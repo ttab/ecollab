@@ -761,11 +761,23 @@ the repository `version` a freeze
 published (absent otherwise), the `session_id` that ended,
 the `state_vector` the session ended with, the Yjs lib0 state vector,
 and its `delete_set`, a Yjs v1 update with no structs carrying the
-ended state's whole delete set, both base64-encoded:
+ended state's whole delete set, both base64-encoded, and on a freeze
+`freeze`, who froze the document and why:
 
 ```json
-{"reason": "frozen", "version": 12, "session_id": "01K6HA2B7C9D3E5F8G0H1J4K6M", "state_vector": "AqTVgcwKOY2Iq7oEAw==", "delete_set": "AAEFAQAC"}
+{"reason": "frozen", "version": 12, "session_id": "01K6HA2B7C9D3E5F8G0H1J4K6M", "state_vector": "AqTVgcwKOY2Iq7oEAw==", "delete_set": "AAEFAQAC", "freeze": {"frozen_by": "core://user/alice", "statuses": ["usable"]}}
 ```
+
+`freeze.frozen_by` is the subject whose publish froze the document,
+and `freeze.statuses` the names of the statuses that publish set on
+the frozen version, such as `usable` or `withheld`, which is what
+tells a publish from a withdrawal. A document the service froze
+itself, because a subscribe found it in a workflow state the
+subscriber asked to have frozen, has `frozen_by`
+`system:auto-freeze-on-subscribe` (`ecollab.FrozenByAutoFreeze`),
+no statuses, and that state as `freeze.workflow_state`. `freeze` is
+absent on every other reason, and on a freeze recorded before the
+service kept it.
 
 On a freeze `state_vector` is the frozen version's, so it answers
 what a writer most wants to know when a publish takes the document

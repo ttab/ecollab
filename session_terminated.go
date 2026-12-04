@@ -112,6 +112,34 @@ type SessionTerminated struct {
 	// one; LacksDeletions is the comparison. Absent whenever
 	// StateVector is. Base64 on the wire, like StateVector.
 	DeleteSet []byte `json:"delete_set,omitempty"`
+
+	// Freeze says who froze the document and why, on a freeze. Nil
+	// for every other reason, and for a freeze the server recorded
+	// before it kept these.
+	Freeze *Freeze `json:"freeze,omitempty"`
+}
+
+// FrozenByAutoFreeze is Freeze.FrozenBy for a document the service
+// froze itself when a subscribe found it in one of the workflow
+// states the subscriber asked to have frozen, rather than a publish.
+// Freeze.WorkflowState is then that state.
+const FrozenByAutoFreeze = "system:auto-freeze-on-subscribe"
+
+// Freeze is who froze a document and why.
+type Freeze struct {
+	// FrozenBy is the subject whose publish froze the document, or
+	// FrozenByAutoFreeze.
+	FrozenBy string `json:"frozen_by,omitempty"`
+
+	// Statuses are the names of the statuses the publish set on the
+	// frozen version, in the order it gave them, such as "usable" or
+	// "withheld": what the publish was. Empty for an auto-freeze,
+	// and for a publish that set none.
+	Statuses []string `json:"statuses,omitempty"`
+
+	// WorkflowState is the document's workflow state that made the
+	// service freeze it, on an auto-freeze only.
+	WorkflowState string `json:"workflow_state,omitempty"`
 }
 
 // ErrNoDeleteSet is LacksDeletions' answer for a message that carries
@@ -149,7 +177,7 @@ func (m SessionTerminated) LacksDeletions(local []byte) (bool, error) {
 func EncodeSessionTerminated(m SessionTerminated) string {
 	data, err := json.Marshal(m)
 	if err != nil {
-		// Strings, a number and a byte slice cannot fail to marshal.
+		// Strings, a number and byte slices cannot fail to marshal.
 		panic(fmt.Sprintf("encode session terminated: %v", err))
 	}
 

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"reflect"
 	"testing"
 
 	"github.com/ttab/ecollab"
@@ -168,8 +169,62 @@ func assertSessionTerminated(t *testing.T, got, want ecollab.SessionTerminated) 
 	if got.Reason != want.Reason || got.Version != want.Version ||
 		got.SessionID != want.SessionID ||
 		!bytes.Equal(got.StateVector, want.StateVector) ||
-		!bytes.Equal(got.DeleteSet, want.DeleteSet) {
+		!bytes.Equal(got.DeleteSet, want.DeleteSet) ||
+		!reflect.DeepEqual(got.Freeze, want.Freeze) {
 		t.Errorf("session terminated = %+v, want %+v", got, want)
+	}
+}
+
+// TestSessionTerminatedFreeze: a freeze says who froze the document
+// and with which statuses, and an auto-freeze the workflow state.
+func TestSessionTerminatedFreeze(t *testing.T) {
+	cases := []struct {
+		name string
+		in   ecollab.SessionTerminated
+		want string
+	}{
+		{
+			name: "publish",
+			in: ecollab.SessionTerminated{
+				Reason:  ecollab.TerminateReasonFrozen,
+				Version: 12,
+				Freeze: &ecollab.Freeze{
+					FrozenBy: "core://user/alice",
+					Statuses: []string{"usable", "done"},
+				},
+			},
+			want: `{"reason":"frozen","version":12,` +
+				`"freeze":{"frozen_by":"core://user/alice","statuses":["usable","done"]}}`,
+		},
+		{
+			name: "auto-freeze",
+			in: ecollab.SessionTerminated{
+				Reason:  ecollab.TerminateReasonFrozen,
+				Version: 7,
+				Freeze: &ecollab.Freeze{
+					FrozenBy:      ecollab.FrozenByAutoFreeze,
+					WorkflowState: "usable",
+				},
+			},
+			want: `{"reason":"frozen","version":7,` +
+				`"freeze":{"frozen_by":"system:auto-freeze-on-subscribe","workflow_state":"usable"}}`,
+		},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			msg := ecollab.EncodeSessionTerminated(c.in)
+			if msg != c.want {
+				t.Errorf("encoded = %s, want %s", msg, c.want)
+			}
+
+			out, err := ecollab.DecodeSessionTerminated(msg)
+			if err != nil {
+				t.Fatalf("decode: %v", err)
+			}
+
+			assertSessionTerminated(t, out, c.in)
+		})
 	}
 }
 

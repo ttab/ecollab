@@ -57,6 +57,17 @@ const (
 	// service gave the session up without materialising it.
 	TerminateReasonLeaseLost TerminateReason = "lease_lost"
 
+	// TerminateReasonTailGap: the session goes on, but this
+	// subscription fell so far behind it that the service had
+	// already trimmed what it was about to be sent. Subscribe again
+	// with the copy: the handshake hands over what it lacks, and the
+	// copy's own unsent work goes back in with it, so nothing is
+	// lost. SessionID is the session, still open; Version and
+	// StateVector are absent, since nothing was materialised. A
+	// client built before this value existed treats it as an unknown
+	// reason, which asks for exactly that.
+	TerminateReasonTailGap TerminateReason = "tail_gap"
+
 	// TerminateReasonRebuilt: a service-managed named document —
 	// today only __presence__ — was rebuilt into a new generation,
 	// materialised afresh from the service's own records under a

@@ -34,6 +34,15 @@ const (
 	// publish had soft-stopped the session. Send it again once
 	// EventPublishCleared says updates flow.
 	UpdateRefusedPublishInProgress UpdateRefusedReason = "publish_in_progress"
+
+	// UpdateRefusedRateLimited: the document's session has taken in
+	// more than the service will hold for it, and updates are paused
+	// until the service has caught up with what it holds. It is per
+	// document, not the connection-wide CloseReasonRateLimited, and
+	// it ends nothing: keep the work and send it again with a later
+	// handshake, as for UpdateRefusedUnavailable. Awareness is not
+	// refused this way; the service drops it while the pause lasts.
+	UpdateRefusedRateLimited UpdateRefusedReason = "rate_limited"
 )
 
 // UpdateRefused is the data of an EventUpdateRefused event.

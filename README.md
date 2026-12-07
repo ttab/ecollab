@@ -726,6 +726,13 @@ what to do with the work, which is still in the client's copy:
   its shape, so a client can tell its own refused update from the
   announcement of a publish. Send the work again after
   `publish_cleared`.
+- `rate_limited` — the document's session holds more than the service
+  will keep for one document, and its updates are paused until the
+  service catches up. It is per document, not the connection-wide
+  `rate_limited` close, and nothing is closed. Keep the work and hand
+  it over again with a later handshake, as for `unavailable`.
+  Awareness for the document is dropped while the pause lasts, not
+  refused.
 
 A reason the client does not know is treated as `unavailable`.
 Read-only, frozen and reaped subscriptions are not answered this
@@ -756,7 +763,8 @@ the session ended and the state it ended with, and
 
 `session_terminated`'s message is `ecollab.SessionTerminated`: the
 `reason` the session ended — `frozen` for a publish, `evicted`,
-`sketch_promoted`, `sketch_discarded`, `lease_lost`, or `rebuilt` —
+`sketch_promoted`, `sketch_discarded`, `lease_lost`, `tail_gap`, or
+`rebuilt` —
 the repository `version` a freeze
 published (absent otherwise), the `session_id` that ended,
 the `state_vector` the session ended with, the Yjs lib0 state vector,
@@ -829,6 +837,18 @@ or `delete_set`:
 
 ```json
 {"reason": "lease_lost", "session_id": "01K6HA2B7C9D3E5F8G0H1J4K6M"}
+```
+
+`tail_gap` is a subscription that fell so far behind its session
+that the service had already trimmed what it was about to send it.
+The session goes on; only the subscription has ended. Subscribe again
+with the copy: the handshake hands over what the copy lacks and takes
+in the copy's own unsent work, so nothing is lost. The message names
+the session, which is still open, and carries no `version`,
+`state_vector` or `delete_set`, since nothing was materialised:
+
+```json
+{"reason": "tail_gap", "session_id": "01K6HA2B7C9D3E5F8G0H1J4K6M"}
 ```
 
 `rebuilt` is a service-managed named document — today only
@@ -998,8 +1018,8 @@ Four things can stop the edits from going through:
   in the same re-handshake.
 - **An update refusal.** The service could not take the Step 2, or
   an update, for another reason — it answers `update_refused` with
-  `unavailable` or `not_subscribed`. The client does not send it again
-  on its own: `WaitDelivered` returns an `*UpdateRefusedError`
+  `unavailable`, `rate_limited` or `not_subscribed`. The client does
+  not send it again on its own: `WaitDelivered` returns an `*UpdateRefusedError`
   carrying the reason, and a `Resync` sends whatever the session
   lacks. On `not_subscribed` a `Close` may already be on its way,
   which is why nothing re-handshakes by itself.

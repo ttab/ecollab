@@ -651,6 +651,29 @@ non-stringable shared types (fragment, subdoc, weak) plus any unknown
 kind a `{"_yjs": "..."}` marker. Inspection therefore never fails on
 unexpected content.
 
+### Walking a document with rich text
+
+The string rendering is lossy, and on a repository document's
+`_collab` state it loses everything: an editor stores a field as a
+YXmlText whose content is embedded block YXmlTexts, so the field has
+no text of its own and renders as `""`. `named.WithStructuredText()`
+renders the rich types as their structure instead, and it is what the
+service's `InspectDocument` uses:
+
+```go
+state, err := named.WalkToJSON(yDoc, ecollab.RootName,
+	named.WithStructuredText())
+```
+
+A YText or YXmlText becomes `{"_yjs": "text" | "xmltext",
+"attributes": {...}, "delta": [...]}`, each delta op an
+`{"insert": "..."}` or an `{"embed": ...}` with its format
+`attributes`, and an embedded block is walked the same way. A
+YXmlElement becomes `{"_yjs": "xmlelement", "tag", "attributes",
+"children"}` and a YXmlFragment `{"_yjs": "fragment", "children"}`.
+Empty attribute maps are left out. Every other kind renders as
+before.
+
 ## The protocol vocabulary
 
 The strings a participant and the service exchange about a session,

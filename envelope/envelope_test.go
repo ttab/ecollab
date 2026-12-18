@@ -2,7 +2,9 @@ package envelope_test
 
 import (
 	"bytes"
+	"encoding/hex"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -489,6 +491,23 @@ func TestRoundTripSubscribeOptions(t *testing.T) {
 				AppIDs: []string{"se.ecms.article-editor", "se.ecms.planning-editor.v2"},
 			},
 		},
+		{
+			name: "only the configuration id",
+			in: envelope.SubscribeOptions{
+				ConfigurationID: testConfigurationID,
+			},
+		},
+		{
+			name: "configuration id with the other options",
+			in: envelope.SubscribeOptions{
+				AdvertisePresence:      boolPtr(true),
+				Observer:               boolPtr(true),
+				FreezeOnWorkflowStates: []string{"usable"},
+				Lineage:                "01J9ZK5Y6QFZ3W7X9N1A2B3C4D",
+				AppIDs:                 []string{"se.ecms.article-editor"},
+				ConfigurationID:        testConfigurationID,
+			},
+		},
 	}
 
 	for _, c := range cases {
@@ -563,7 +582,140 @@ func TestRoundTripSubscribeOptions(t *testing.T) {
 			if !slices.Equal(got.AppIDs, c.in.AppIDs) {
 				t.Errorf("AppIDs = %q, want %q", got.AppIDs, c.in.AppIDs)
 			}
+
+			if got.ConfigurationID != c.in.ConfigurationID {
+				t.Errorf("ConfigurationID = %q, want %q",
+					got.ConfigurationID, c.in.ConfigurationID)
+			}
 		})
+	}
+}
+
+// testConfigurationID is a configuration id as the service computes
+// one: 64 hex characters.
+const testConfigurationID = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
+
+// TestSubscribeOptionsConfigurationWire pins whole frames to the bytes
+// a client writes, for chrome's TypeScript encoder to pin the same.
+// configuration_id is the id's bytes behind the value's length
+// prefix. An empty id is not sent at all, so a client declaring
+// nothing writes the frame an older client does, byte for byte.
+func TestSubscribeOptionsConfigurationWire(t *testing.T) {
+	cases := []struct {
+		name string
+		in   envelope.SubscribeOptions
+		want string
+	}{
+		{
+			// varstring "doc", type 9, zero options: what a client
+			// wrote before configuration_id existed.
+			name: "nothing declared",
+			want: "03646f63" + "09" + "00",
+		},
+		{
+			name: "the configuration id",
+			in:   envelope.SubscribeOptions{ConfigurationID: testConfigurationID},
+			want: "03646f63" + "09" + "01" +
+				"10" + hex.EncodeToString([]byte("configuration_id")) +
+				"40" + hex.EncodeToString([]byte(testConfigurationID)),
+		},
+		{
+			// Keys in the encoder's order: observer before the id.
+			name: "an observer declaring the configuration id",
+			in: envelope.SubscribeOptions{
+				Observer:        boolPtr(true),
+				ConfigurationID: testConfigurationID,
+			},
+			want: "03646f63" + "09" + "02" +
+				"08" + hex.EncodeToString([]byte("observer")) + "01" + "01" +
+				"10" + hex.EncodeToString([]byte("configuration_id")) +
+				"40" + hex.EncodeToString([]byte(testConfigurationID)),
+		},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			wire, err := envelope.EncodeSubscribeOptions("doc", c.in)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if got := hex.EncodeToString(wire); got != c.want {
+				t.Errorf("frame = %s, want %s", got, c.want)
+			}
+		})
+	}
+
+	// The literal the README and chrome's test pin, so the
+	// concatenation above cannot drift from it unnoticed.
+	const pinned = "03646f63090110636f6e66696775726174696f6e5f696440" +
+		"39663836643038313838346337643635396132666561613063353561643031" +
+		"356133626634663162326230623832326364313564366331356230663030613038"
+
+	if cases[1].want != pinned {
+		t.Errorf("pinned frame = %s, want %s", cases[1].want, pinned)
+	}
+}
+
+// TestSubscribeOptionsConfigurationIDRefused: an over-long id is
+// refused by the encoder and by the decoder.
+func TestSubscribeOptionsConfigurationIDRefused(t *testing.T) {
+	long := strings.Repeat("a", envelope.MaxConfigurationIDLen+1)
+
+	_, err := envelope.EncodeSubscribeOptions("doc", envelope.SubscribeOptions{
+		ConfigurationID: long,
+	})
+	if !errors.Is(err, envelope.ErrInvalidFrame) {
+		t.Fatalf("Encode err = %v, want ErrInvalidFrame", err)
+	}
+
+	// Hand-built, since Encode refuses to produce it.
+	var pl lib0.Encoder
+
+	pl.WriteVarUint(1)
+	pl.WriteVarString(envelope.SubscribeOptionConfigurationID)
+	pl.WriteVarUint(uint64(len(long)))
+	pl.WriteBytes([]byte(long))
+
+	_, err = envelope.DecodeSubscribeOptions(pl.Bytes())
+	if !errors.Is(err, envelope.ErrInvalidFrame) {
+		t.Fatalf("Decode err = %v, want ErrInvalidFrame", err)
+	}
+}
+
+// TestSubscribeOptionsOwnerRevisionSkipped: owner_revision, which an
+// earlier unreleased build wrote as a varuint, is a key this build
+// does not know. A frame carrying it decodes as though it were
+// absent, with the keys around it intact.
+func TestSubscribeOptionsOwnerRevisionSkipped(t *testing.T) {
+	var rev lib0.Encoder
+
+	rev.WriteVarUint(300)
+
+	var pl lib0.Encoder
+
+	pl.WriteVarUint(3)
+
+	pl.WriteVarString(envelope.SubscribeOptionObserver)
+	pl.WriteVarUint(1)
+	pl.WriteBytes([]byte{1})
+
+	pl.WriteVarString("owner_revision")
+	pl.WriteVarUint(uint64(len(rev.Bytes())))
+	pl.WriteBytes(rev.Bytes())
+
+	pl.WriteVarString(envelope.SubscribeOptionConfigurationID)
+	pl.WriteVarUint(uint64(len(testConfigurationID)))
+	pl.WriteBytes([]byte(testConfigurationID))
+
+	got, err := envelope.DecodeSubscribeOptions(pl.Bytes())
+	if err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+
+	if got.Observer == nil || !*got.Observer ||
+		got.ConfigurationID != testConfigurationID {
+		t.Errorf("decoded = %+v", got)
 	}
 }
 
@@ -741,6 +893,64 @@ func TestRoundTripSyncedPayload(t *testing.T) {
 // an option key the current build doesn't know is skipped without
 // error, leaving the recognised keys intact.
 func TestSubscribeOptionsUnknownKeyIgnored(t *testing.T) {
+	// A frame from a newer client, with keys this build does not
+	// know between and around the ones it does. A decoder built
+	// before configuration_id reads it the same way: through the
+	// default branch, on the outer length prefix.
+	var pl lib0.Encoder
+
+	pl.WriteVarUint(4)
+
+	pl.WriteVarString("from_the_future")
+	pl.WriteVarUint(3)
+	pl.WriteBytes([]byte{0xff, 0x80, 0x01})
+
+	pl.WriteVarString(envelope.SubscribeOptionObserver)
+	pl.WriteVarUint(1)
+	pl.WriteBytes([]byte{1})
+
+	pl.WriteVarString("another_future_key")
+	pl.WriteVarUint(0)
+
+	pl.WriteVarString(envelope.SubscribeOptionLineage)
+	pl.WriteVarUint(4)
+	pl.WriteBytes([]byte("abcd"))
+
+	mixed, err := envelope.DecodeSubscribeOptions(pl.Bytes())
+	if err != nil {
+		t.Fatalf("DecodeSubscribeOptions(unknown keys): %v", err)
+	}
+
+	if mixed.Observer == nil || !*mixed.Observer || mixed.Lineage != "abcd" {
+		t.Errorf("known keys around unknown ones = %+v", mixed)
+	}
+
+	// The new key written by this build: an older decoder sees a key
+	// it does not know, behind a length prefix it can skip without
+	// reading the value.
+	withNew, err := envelope.EncodeSubscribeOptions("doc-x", envelope.SubscribeOptions{
+		AdvertisePresence: boolPtr(true),
+		ConfigurationID:   testConfigurationID,
+	})
+	if err != nil {
+		t.Fatalf("encode with the new keys: %v", err)
+	}
+
+	withNewFrame, err := envelope.Decode(withNew)
+	if err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+
+	skipped, err := skipKeys(withNewFrame.Payload,
+		envelope.SubscribeOptionConfigurationID)
+	if err != nil {
+		t.Fatalf("skip the new key as an older decoder would: %v", err)
+	}
+
+	if skipped != 1 {
+		t.Errorf("skipped %d keys, want 1", skipped)
+	}
+
 	// Build a payload with: known key + unknown key + known key.
 	wire, err := envelope.EncodeSubscribeOptions("doc-x", envelope.SubscribeOptions{
 		AdvertisePresence: boolPtr(true),
@@ -767,6 +977,52 @@ func TestSubscribeOptionsUnknownKeyIgnored(t *testing.T) {
 	if opts.AdvertisePresence == nil || !*opts.AdvertisePresence {
 		t.Errorf("AdvertisePresence = %v, want pointer to true", opts.AdvertisePresence)
 	}
+}
+
+// skipKeys walks a subscribe-options payload as a decoder that does
+// not know keys would: reading each key and skipping its value on the
+// outer length prefix alone. It returns how many of the keys it met,
+// and an error if the payload does not walk cleanly to its end.
+func skipKeys(payload []byte, keys ...string) (int, error) {
+	d := lib0.NewDecoder(payload)
+
+	count, err := d.ReadVarUint()
+	if err != nil {
+		return 0, fmt.Errorf("option count: %w", err)
+	}
+
+	var met int
+
+	for range count {
+		key, err := d.ReadVarString()
+		if err != nil {
+			return met, fmt.Errorf("option key: %w", err)
+		}
+
+		n, err := d.ReadVarUint()
+		if err != nil {
+			return met, fmt.Errorf("value length of %q: %w", key, err)
+		}
+
+		rest := d.Remaining()
+		if n > uint64(len(rest)) {
+			return met, fmt.Errorf("value of %q runs past the payload", key)
+		}
+
+		if _, err := d.ReadN(len(rest[:n])); err != nil {
+			return met, fmt.Errorf("value of %q: %w", key, err)
+		}
+
+		if slices.Contains(keys, key) {
+			met++
+		}
+	}
+
+	if !d.EOF() {
+		return met, fmt.Errorf("%d trailing bytes", len(d.Remaining()))
+	}
+
+	return met, nil
 }
 
 func boolPtr(b bool) *bool {

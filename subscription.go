@@ -55,7 +55,10 @@ const (
 
 	// CloseReasonSubscribeFailed: the subscription could not be
 	// opened, for a reason with no vocabulary of its own. The
-	// message carries the detail. Retrying may work. A subscribe
+	// message carries the detail. Retrying may work, after a backoff:
+	// a subscribe the service could not place at the generation gate,
+	// because it could not read the registered configurations or
+	// cannot run the declared one, is refused this way. A subscribe
 	// refused because the document is frozen is the one structured
 	// case: its message is the freeze's SessionTerminated, which
 	// Terminated decodes, and retrying will not work until the
@@ -69,9 +72,11 @@ const (
 
 	// CloseReasonSessionTerminated: the editing session this
 	// subscription belonged to has ended — it was frozen for a
-	// publish, evicted, or the sketch was promoted — or a
-	// service-managed named document was rebuilt into a new
-	// generation, when the client discards its copy. The document is
+	// publish, evicted, handed over to a client on a higher
+	// generation, closed idle on an exclusive configuration, or the
+	// sketch was promoted — or a service-managed named document was
+	// rebuilt into a new generation, when the client discards its
+	// copy. The document is
 	// not gone; a fresh subscribe opens a new session from the
 	// repository version, or the new generation of a named
 	// document. The message is a JSON object, SessionTerminated,
@@ -113,6 +118,34 @@ const (
 	// keeping from it (into a sketch, say), and subscribe again with
 	// an empty document.
 	CloseReasonLineageMismatch = "lineage_mismatch"
+
+	// CloseReasonGenerationRefused: the generation gate refused a
+	// subscribe. The configuration the client declared, with
+	// WithConfiguration, cannot join the document now: it is not
+	// registered, it is a generation below the service's minimum or
+	// below the document's, or the document is held by a session of
+	// another configuration this client may not join. Doc-scoped, and
+	// no subscription is opened. The message is a JSON object,
+	// GenerationRefused, whose reason says what to do: reload into a
+	// newer configuration on retired and below_document, read the
+	// document and subscribe again after its session ends on occupied
+	// and other_configuration. GenerationRefusedError carries it
+	// decoded. Named documents are never gated, and nothing is gated
+	// while the service has no generation registered.
+	CloseReasonGenerationRefused = "generation_refused"
+
+	// CloseReasonGenerationHandover: a read-write subscribe on a
+	// higher generation than the open session's. The session is being
+	// handed over: its writers are stopped, its last version is
+	// written under its own configuration, and it ends. Doc-scoped,
+	// and no subscription is opened. Read the document meanwhile and
+	// subscribe again once the session has ended, or after a backoff:
+	// that subscribe starts a new lineage from the version the
+	// handover wrote. The message is a JSON object,
+	// GenerationHandover, saying the generation the session is handed
+	// to, since when, and whether the handover is postponed;
+	// GenerationHandoverError carries it decoded.
+	CloseReasonGenerationHandover = "generation_handover"
 
 	// CloseReasonSubscriptionLimit: the connection already holds as
 	// many subscriptions as it may. Connection-wide: the whole

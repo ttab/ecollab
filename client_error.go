@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strings"
 
 	"connectrpc.com/connect"
 	"google.golang.org/protobuf/encoding/protowire"
@@ -22,10 +23,14 @@ type CloseError struct {
 	Reason string
 
 	// Message is the server's detail, where it had one to give. It is
-	// for a log line or a person, never for a branch, with two
+	// for a log line or a person, never for a branch, with four
 	// exceptions that are structured: CloseReasonLineageMismatch's, a
 	// JSON LineageMismatch, which LineageMismatchError carries
-	// decoded, and CloseReasonSessionTerminated's, a JSON
+	// decoded; CloseReasonGenerationRefused's, a JSON
+	// GenerationRefused, which GenerationRefusedError carries
+	// decoded; CloseReasonGenerationHandover's, a JSON
+	// GenerationHandover, which GenerationHandoverError carries
+	// decoded; and CloseReasonSessionTerminated's, a JSON
 	// SessionTerminated, which Terminated decodes.
 	Message string
 }
@@ -120,32 +125,155 @@ func (e *LineageMismatchError) Unwrap() error {
 	return e.close
 }
 
+// GenerationRefusedError is the server refusing a subscribe at the
+// generation gate: the configuration it declared, with
+// WithConfiguration, or generation 0 when it declared none, may not
+// join the document now. It is a CloseError with
+// CloseReasonGenerationRefused, carrying the decoded message, and
+// errors.As finds the *CloseError underneath it, so Reason reports
+// generation_refused.
+//
+// Nothing was opened: no session, no lock, nothing merged, and the
+// local document is as it was. What to do depends on the reason; see
+// the GenerationRefused* constants. The client does not resubscribe
+// by itself, and subscribing again with the same declaration is
+// refused the same way until the document's session has ended, for
+// occupied and other_configuration, or never, for retired and
+// below_document, which need a configuration of at least Required.
+type GenerationRefusedError struct {
+	// Doc is the document whose subscribe was refused.
+	Doc string
+
+	GenerationRefused
+
+	close *CloseError
+}
+
+func (e *GenerationRefusedError) Error() string {
+	declared := "generation 0"
+	if e.Declared != "" {
+		declared = fmt.Sprintf("configuration %q", e.Declared)
+	}
+
+	switch e.Reason {
+	case GenerationRefusedUnknown:
+		return fmt.Sprintf(
+			"the subscribe to %q declared %s, which the service has not registered",
+			e.Doc, declared)
+	case GenerationRefusedRetired, GenerationRefusedBelowDocument:
+		return fmt.Sprintf(
+			"the subscribe to %q declared %s at generation %d, and generation %d is required (%s)",
+			e.Doc, declared, e.DeclaredGeneration, e.Required, e.Reason)
+	case GenerationRefusedOccupied:
+		return fmt.Sprintf(
+			"the subscribe to %q declared %s, and a session of another configuration holds the document (held by %s)",
+			e.Doc, declared, strings.Join(e.HeldBy, ", "))
+	case GenerationRefusedOtherConfiguration:
+		return fmt.Sprintf(
+			"the subscribe to %q declared %s, and the open session runs another configuration",
+			e.Doc, declared)
+	}
+
+	return fmt.Sprintf("the subscribe to %q declared %s, which the service refused: %s",
+		e.Doc, declared, e.Reason)
+}
+
+// Unwrap returns the *CloseError the server sent.
+func (e *GenerationRefusedError) Unwrap() error {
+	return e.close
+}
+
+// GenerationHandoverError is the server answering a read-write
+// subscribe on a higher generation than the open session's: the
+// session is being handed over to it. It is a CloseError with
+// CloseReasonGenerationHandover, carrying the decoded message, and
+// errors.As finds the *CloseError underneath it, so Reason reports
+// generation_handover.
+//
+// Nothing was opened. The session ends once its last version is
+// written, and the next subscribe with the same declaration starts a
+// new lineage from that version. The client does not resubscribe by
+// itself: read the document meanwhile, and subscribe again after a
+// backoff. Until the session has ended that subscribe is answered the
+// same way; while Postponed, the session's writers are still at work
+// and it may take a while.
+type GenerationHandoverError struct {
+	// Doc is the document whose subscribe was answered.
+	Doc string
+
+	GenerationHandover
+
+	close *CloseError
+}
+
+func (e *GenerationHandoverError) Error() string {
+	if e.Postponed {
+		return fmt.Sprintf(
+			"the session of %q is being handed over to generation %d, postponed: %s",
+			e.Doc, e.To, e.Reason)
+	}
+
+	return fmt.Sprintf("the session of %q is being handed over to generation %d",
+		e.Doc, e.To)
+}
+
+// Unwrap returns the *CloseError the server sent.
+func (e *GenerationHandoverError) Unwrap() error {
+	return e.close
+}
+
 // closeError is the error a server Close ends a subscription with:
 // a *LineageMismatchError for lineage_mismatch, which carries the
-// lineage the subscribe declared, and a plain *CloseError for
-// everything else.
+// lineage the subscribe declared, a *GenerationRefusedError for
+// generation_refused, a *GenerationHandoverError for
+// generation_handover, and a plain *CloseError for everything else.
+//
+// A structured message that does not decode keeps its close reason:
+// the reason is what a caller acts on, so the refusal is not lost
+// over its detail.
 func closeError(doc, reason, message, declared string) error {
 	closed := &CloseError{Doc: doc, Reason: reason, Message: message}
 
-	if reason != CloseReasonLineageMismatch {
-		return closed
+	switch reason {
+	case CloseReasonGenerationRefused:
+		refused, err := DecodeGenerationRefused(message)
+		if err != nil {
+			refused = GenerationRefused{}
+		}
+
+		return &GenerationRefusedError{
+			Doc:               doc,
+			GenerationRefused: refused,
+			close:             closed,
+		}
+	case CloseReasonGenerationHandover:
+		handover, err := DecodeGenerationHandover(message)
+		if err != nil {
+			handover = GenerationHandover{}
+		}
+
+		return &GenerationHandoverError{
+			Doc:                doc,
+			GenerationHandover: handover,
+			close:              closed,
+		}
+	case CloseReasonLineageMismatch:
+		mismatch, err := DecodeLineageMismatch(message)
+		if err != nil {
+			mismatch = LineageMismatch{Reason: LineageEndReasonUnknown}
+		}
+
+		return &LineageMismatchError{
+			Doc:      doc,
+			Declared: declared,
+			Current:  mismatch.Lineage,
+			Reason:   mismatch.Reason,
+			Version:  mismatch.Version,
+			close:    closed,
+		}
 	}
 
-	mismatch, err := DecodeLineageMismatch(message)
-	if err != nil {
-		// Not the JSON the server sends; keep what there is rather
-		// than lose the refusal over its detail.
-		mismatch = LineageMismatch{Reason: LineageEndReasonUnknown}
-	}
-
-	return &LineageMismatchError{
-		Doc:      doc,
-		Declared: declared,
-		Current:  mismatch.Lineage,
-		Reason:   mismatch.Reason,
-		Version:  mismatch.Version,
-		close:    closed,
-	}
+	return closed
 }
 
 // ResyncTooLargeError ends a subscription whose answer to the

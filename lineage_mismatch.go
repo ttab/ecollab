@@ -70,6 +70,18 @@ const (
 	// re-applying any of it.
 	LineageEndReasonLeaseLost LineageEndReason = "lease_lost"
 
+	// LineageEndReasonSuperseded: the lineage's session was handed
+	// over to a client on a higher generation. Its last version was
+	// written, and the next lineage was seeded from it. Version is
+	// that version; set aside what the copy holds beyond it.
+	LineageEndReasonSuperseded LineageEndReason = "superseded"
+
+	// LineageEndReasonExclusiveClosed: the lineage's session ran an
+	// exclusive configuration, whose sessions end with a final
+	// version and are never resumed. Version is that final version;
+	// set aside what the copy holds beyond it.
+	LineageEndReasonExclusiveClosed LineageEndReason = "exclusive_closed"
+
 	// LineageEndReasonUnknown: the server has no record of how the
 	// lineage ended, or of the lineage at all.
 	LineageEndReasonUnknown LineageEndReason = "unknown"

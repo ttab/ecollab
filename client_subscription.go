@@ -29,6 +29,7 @@ type subscribeConfig struct {
 	advertise   *bool
 	freezeOn    []string
 	lineage     string
+	configID    string
 	doc         *goyjs.Doc
 	onUpdate    func(update []byte, seed bool)
 	onAwareness func(update []byte)
@@ -101,6 +102,25 @@ func WithDoc(doc *goyjs.Doc) SubscribeOption {
 func WithLineage(lineage string) SubscribeOption {
 	return func(c *subscribeConfig) {
 		c.lineage = lineage
+	}
+}
+
+// WithConfiguration declares the configuration the client stages
+// with: the configuration id its codecs run, lowercase hex, the one it
+// fetched. Declaring nothing, or an empty id, is generation 0.
+//
+// While the service has no generation registered, nothing is gated
+// and every subscribe is generation 0, whatever it declares. Once it
+// has, a read-write subscribe joins only a session of this
+// configuration. One on a higher generation than the open session's
+// hands that session over and is answered with a
+// *GenerationHandoverError; any other it may not join is refused with
+// a *GenerationRefusedError. A read-only subscribe joins only a
+// session of its own configuration and never hands anything over.
+// Named documents are never gated.
+func WithConfiguration(configurationID string) SubscribeOption {
+	return func(c *subscribeConfig) {
+		c.configID = configurationID
 	}
 }
 
@@ -196,6 +216,14 @@ type Subscription struct {
 	// publish_in_progress to the next publish_cleared.
 	softStopped bool
 
+	// handoverGated says a handover's update gate is up: true from an
+	// update_refused with handover_in_progress to the next
+	// generation_handover_postponed, which lifts the gate. The
+	// announcement does not set it, since updates flow until its
+	// gate_at; the refusal is what shows the gate is up. A handover
+	// that completes ends the subscription instead.
+	handoverGated bool
+
 	// inFlight is a sync step 2 that has gone out and not yet been
 	// confirmed. The step 1 of the next handshake confirms it, since
 	// the server handles a connection's messages in order: a
@@ -204,7 +232,8 @@ type Subscription struct {
 	inFlight *step2Flight
 
 	// resyncOwed says a sync step 2 was refused, or held back, by the
-	// soft-stop, and the subscription re-handshakes when it clears.
+	// soft-stop or a handover's gate, and the subscription
+	// re-handshakes when both have cleared.
 	resyncOwed    bool
 	rehandshaking bool
 
@@ -214,7 +243,8 @@ type Subscription struct {
 	dropped bool
 
 	// refused is the service's update_refused for work this
-	// subscription sent, for any reason but a publish soft-stop: the
+	// subscription sent, for any reason but a publish soft-stop or a
+	// handover's gate: the
 	// work is not in the session, and nothing sends it again until
 	// the next handshake, which clears it.
 	refused *UpdateRefusedError
@@ -268,7 +298,11 @@ type Subscription struct {
 // is finishing; subscribe again after a short wait),
 // CloseReasonSubscribeFailed — a
 // *LineageMismatchError when the local document belongs to a history
-// the session no longer has, a *ResyncTooLargeError when its offline
+// the session no longer has, a *GenerationRefusedError when the
+// configuration declared with WithConfiguration may not join the
+// document, a *GenerationHandoverError when the subscribe is handing
+// the document's session over to that configuration, a
+// *ResyncTooLargeError when its offline
 // edits are too large to send, and the stream's terminal error when
 // the refusal took the whole connection, as the subscription cap
 // does. A document passed with WithDoc is untouched by any of them:
@@ -363,6 +397,7 @@ func (c subscribeConfig) request(
 			Observer:               c.observer,
 			FreezeOnWorkflowStates: c.freezeOn,
 			Lineage:                lineage,
+			ConfigurationId:        c.configID,
 		},
 	}
 }
@@ -670,22 +705,27 @@ var ErrResyncDropped = errors.New("the session did not take the local changes")
 // nothing is owed, which is the usual case when Subscribe returns:
 // a step 2 that went out has been confirmed by then.
 //
-// What it waits through is a publish soft-stop. The server refuses
-// a step 2 while one is in force, and the subscription holds it and
-// sends it again when the soft-stop clears, so the edits are only
-// delivered then. A client that means to discard its persisted copy,
+// What it waits through is a publish soft-stop, and a handover's
+// update gate. The server refuses a step 2 while either is in force,
+// and the subscription holds it and sends it again when the
+// soft-stop clears, or the handover is postponed, so the edits are
+// only delivered then. A handover that completes ends the
+// subscription, and the subscription's error is returned: the
+// session's TerminateReasonSuperseded, whose state says what of the
+// work the last version holds. A client that means to discard its persisted copy,
 // or to Close, after resuming waits here first.
 //
 // It returns ErrResyncDropped when the server dropped the step 2
 // without refusing it, an *UpdateRefusedError when the server
 // refused it, or an update made with Update, for any reason but a
-// soft-stop, the subscription's error when the subscription ends
+// soft-stop or a handover's gate, the subscription's error when the subscription ends
 // with something still owed, and the context's error when that ends
 // first. Resync sends the work again after either of the first two.
 // Updates made with Update are otherwise not tracked here: they are
 // forwarded as they are made, and one shows up only once the
-// server's refusal of it has arrived. One refused under a soft-stop is owed
-// like a held step 2, and sent with it when the soft-stop clears.
+// server's refusal of it has arrived. One refused under a soft-stop,
+// or a handover's gate, is owed like a held step 2, and sent with it
+// when that clears.
 func (s *Subscription) WaitDelivered(ctx context.Context) error {
 	for {
 		s.mu.Lock()
@@ -1055,7 +1095,7 @@ func (s *Subscription) answerStep1(serverSV []byte) {
 	case s.refused != nil:
 		// WaitDelivered reports the refusal.
 		s.inFlight = nil
-	case s.softStopped:
+	case s.softStopped || s.handoverGated:
 		s.inFlight = nil
 		s.resyncOwed = true
 	default:
@@ -1070,7 +1110,7 @@ func (s *Subscription) answerStep1(serverSV []byte) {
 		s.resyncOwed = false
 	}
 
-	send := news && !s.softStopped && s.refused == nil &&
+	send := news && !s.softStopped && !s.handoverGated && s.refused == nil &&
 		len(diff) <= MaxSyncStep2Bytes
 
 	s.signalDeliveryLocked()
@@ -1121,6 +1161,13 @@ func (s *Subscription) signalDeliveryLocked() {
 // owed a resync re-handshakes; if the work had in fact landed, the
 // server's step 1 shows it and there is nothing to send.
 //
+// A handover's update gate is followed the same way, from the
+// update_refused with handover_in_progress that shows it is up to the
+// generation_handover_postponed that lifts it; work owed under either
+// is sent once neither holds it. A handover that completes ends the
+// subscription with session_terminated superseded instead, and
+// WaitDelivered then reports that.
+//
 // Any other refusal marks the work undelivered and stops there:
 // WaitDelivered reports it, and Resync sends it again. In particular
 // a not_subscribed refusal does not re-handshake, because the Close
@@ -1143,14 +1190,8 @@ func (s *Subscription) observeEvent(ev Event) {
 		s.observeRefusal(ev.Data)
 	case EventPublishCleared:
 		s.mu.Lock()
-
 		s.softStopped = false
-
-		spawn := s.resyncOwed && !s.rehandshaking
-		if spawn {
-			s.rehandshaking = true
-		}
-
+		spawn := s.resumeLocked()
 		s.mu.Unlock()
 
 		if spawn {
@@ -1158,7 +1199,30 @@ func (s *Subscription) observeEvent(ev Event) {
 			// that only the read loop can deliver.
 			go s.rehandshake()
 		}
+	case EventGenerationHandoverPostponed:
+		s.mu.Lock()
+		s.handoverGated = false
+		spawn := s.resumeLocked()
+		s.mu.Unlock()
+
+		if spawn {
+			go s.rehandshake()
+		}
 	}
+}
+
+// resumeLocked reports whether work held back by a publish soft-stop
+// or a handover's gate is to be sent again now: something is owed,
+// neither is in force any longer, and no re-handshake is running. It
+// marks the re-handshake as running when it is. Called with mu held.
+func (s *Subscription) resumeLocked() bool {
+	spawn := s.resyncOwed && !s.softStopped && !s.handoverGated &&
+		!s.rehandshaking
+	if spawn {
+		s.rehandshaking = true
+	}
+
+	return spawn
 }
 
 // observeRefusal handles an update_refused. Data that cannot be read
@@ -1176,11 +1240,22 @@ func (s *Subscription) observeRefusal(data []byte) {
 
 	s.inFlight = nil
 
-	if reason == UpdateRefusedPublishInProgress {
+	switch reason {
+	case UpdateRefusedPublishInProgress:
 		// Owed until the soft-stop clears. The announcement that
 		// comes with the refusal is what marks the soft-stop.
 		s.resyncOwed = true
-	} else {
+	case UpdateRefusedHandoverInProgress:
+		// Owed until the handover is postponed, which lifts the
+		// gate, or the session ends, which settles it.
+		s.resyncOwed = true
+		s.handoverGated = true
+	case UpdateRefusedUnavailable, UpdateRefusedNotSubscribed,
+		UpdateRefusedRateLimited:
+		s.refused = &UpdateRefusedError{Doc: s.docID, Reason: reason}
+	default:
+		// A reason this build does not know is reported as it came,
+		// and handled as unavailable is: work a Resync sends again.
 		s.refused = &UpdateRefusedError{Doc: s.docID, Reason: reason}
 	}
 

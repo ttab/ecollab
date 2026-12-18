@@ -79,6 +79,29 @@ const (
 	// StateVector absent: the ended state of a copy the client
 	// throws away is not worth comparing.
 	TerminateReasonRebuilt TerminateReason = "rebuilt"
+
+	// TerminateReasonSuperseded: the session was handed over to a
+	// client on a higher generation (see
+	// CloseReasonGenerationHandover). Its last version was written
+	// under its own configuration, and its lineage has ended: the next
+	// session starts a new one from that version, so the copy cannot
+	// rejoin. Version is the version written, StateVector and
+	// DeleteSet the state it was made from, and Generation the
+	// generation the session was handed to. Settle the copy as after
+	// a freeze: set aside what the ended state lacks. When no version
+	// was written StateVector and DeleteSet are absent, and the whole
+	// copy is set aside. Then take a configuration of at least
+	// Generation before subscribing again: a subscribe on the old one
+	// is refused generation_refused.
+	TerminateReasonSuperseded TerminateReason = "superseded"
+
+	// TerminateReasonExclusiveIdle: the session ran an exclusive
+	// configuration, and its document had not changed for thirty
+	// minutes. Version is its final version and StateVector and
+	// DeleteSet the state it was made from; it is never resumed.
+	// Settle the copy as after a freeze. Subscribing again starts a
+	// new session from that version.
+	TerminateReasonExclusiveIdle TerminateReason = "exclusive_idle"
 )
 
 // SessionTerminated is the message of a CloseReasonSessionTerminated
@@ -89,9 +112,10 @@ type SessionTerminated struct {
 	// Reason is why the session ended.
 	Reason TerminateReason `json:"reason"`
 
-	// Version is the repository version a freeze published. Zero
-	// for every other reason, and for a freeze the server has no
-	// version for.
+	// Version is the repository version a freeze published, or the
+	// final version a handover or an exclusive session's idle close
+	// wrote. Zero for every other reason, and when the server has no
+	// version for it.
 	Version int64 `json:"version,omitempty"`
 
 	// SessionID is the session that ended. Empty when the server did
@@ -128,6 +152,13 @@ type SessionTerminated struct {
 	// for every other reason, and for a freeze the server recorded
 	// before it kept these.
 	Freeze *Freeze `json:"freeze,omitempty"`
+
+	// Generation is the generation the session was handed to, on
+	// TerminateReasonSuperseded: the lowest the client's configuration
+	// must be at before it subscribes again. Zero for every other
+	// reason. It is a session generation, not the generation of a
+	// named document that TerminateReasonRebuilt speaks of.
+	Generation int64 `json:"generation,omitempty"`
 }
 
 // FrozenByAutoFreeze is Freeze.FrozenBy for a document the service

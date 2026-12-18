@@ -981,6 +981,188 @@ func TestClientResendsAnUpdateRefusedDuringSoftStop(t *testing.T) {
 	}
 }
 
+// TestClientResendsAnUpdateRefusedDuringHandover: an update refused
+// under a handover's update gate is owed, not reported; a publish
+// clearing meanwhile does not send it into the gate, and the
+// re-handshake when the handover is postponed delivers it.
+func TestClientResendsAnUpdateRefusedDuringHandover(t *testing.T) {
+	f := newFakeStream()
+	srv := newSessionServer(t)
+	srv.attach(f)
+
+	c := ecollab.NewClient(t.Context(), f)
+
+	sub, err := c.Subscribe(t.Context(), testDoc)
+	if err != nil {
+		t.Fatalf("Subscribe: %v", err)
+	}
+
+	f.push(handoverAnnounced(9))
+
+	srv.set(func(srv *sessionServer) {
+		srv.refuseWith = ecollab.UpdateRefusedHandoverInProgress
+	})
+
+	err = sub.Update(t.Context(), func(doc *goyjs.Doc) error {
+		return doc.MapSetString(ecollab.RootName, "title", "Typed at the gate")
+	})
+	if err != nil {
+		t.Fatalf("Update: %v", err)
+	}
+
+	eventually(t, "the update to be owed", func() bool {
+		short, cancel := context.WithTimeout(t.Context(), 10*time.Millisecond)
+		defer cancel()
+
+		return errors.Is(sub.WaitDelivered(short), context.DeadlineExceeded)
+	})
+
+	// The gate is not a soft-stop: a publish clearing leaves the work
+	// owed.
+	f.push(publishEvent(ecollab.EventPublishCleared))
+
+	short, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+
+	if err := sub.WaitDelivered(short); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("WaitDelivered with the gate up = %v, want the work still owed", err)
+	}
+
+	if n := len(step2s(f)); n != 0 {
+		t.Errorf("sent %d sync step 2s with the gate up, want 0", n)
+	}
+
+	srv.set(func(srv *sessionServer) { srv.refuseWith = "" })
+
+	f.push(&collabv1.CollaborateResponse{
+		Doc: testDoc,
+		Payload: &collabv1.CollaborateResponse_Event{
+			Event: &collabv1.Event{
+				Name: ecollab.EventGenerationHandoverPostponed,
+				Data: ecollab.EncodeGenerationHandoverPostponed(
+					ecollab.GenerationHandoverPostponed{
+						Reason: ecollab.HandoverPostponedReflectFailed,
+					}),
+			},
+		},
+	})
+
+	if err := sub.WaitDelivered(waitCtx(t)); err != nil {
+		t.Fatalf("WaitDelivered after the handover was postponed: %v", err)
+	}
+
+	if got := srv.title(t); got != "Typed at the gate" {
+		t.Errorf("server title = %q, want the refused edit", got)
+	}
+
+	if n := len(step2s(f)); n != 1 {
+		t.Errorf("sent %d sync step 2s, want 1", n)
+	}
+}
+
+// TestClientHandoverEndsWithWorkOwed: work refused under the gate of
+// a handover that completes is settled against the session's end:
+// WaitDelivered returns the superseded close, whose message carries
+// the generation and the state the last version was made from.
+func TestClientHandoverEndsWithWorkOwed(t *testing.T) {
+	f := newFakeStream()
+	srv := newSessionServer(t)
+	srv.attach(f)
+
+	c := ecollab.NewClient(t.Context(), f)
+
+	sub, err := c.Subscribe(t.Context(), testDoc)
+	if err != nil {
+		t.Fatalf("Subscribe: %v", err)
+	}
+
+	srv.set(func(srv *sessionServer) {
+		srv.refuseWith = ecollab.UpdateRefusedHandoverInProgress
+	})
+
+	err = sub.Update(t.Context(), func(doc *goyjs.Doc) error {
+		return doc.MapSetString(ecollab.RootName, "title", "Typed at the gate")
+	})
+	if err != nil {
+		t.Fatalf("Update: %v", err)
+	}
+
+	eventually(t, "the update to be owed", func() bool {
+		short, cancel := context.WithTimeout(t.Context(), 10*time.Millisecond)
+		defer cancel()
+
+		return errors.Is(sub.WaitDelivered(short), context.DeadlineExceeded)
+	})
+
+	srv.mu.Lock()
+	ended := ecollab.SessionTerminated{
+		Reason:      ecollab.TerminateReasonSuperseded,
+		Version:     14,
+		SessionID:   "01K6HA2B7C9D3E5F8G0H1J4K6M",
+		StateVector: srv.doc.StateVectorV1(),
+		DeleteSet:   srv.doc.EncodeDiffV1(srv.doc.StateVectorV1()),
+		Generation:  9,
+	}
+	srv.mu.Unlock()
+
+	f.push(&collabv1.CollaborateResponse{
+		Doc: testDoc,
+		Payload: &collabv1.CollaborateResponse_Close{
+			Close: &collabv1.Close{
+				Reason:  ecollab.CloseReasonSessionTerminated,
+				Message: ecollab.EncodeSessionTerminated(ended),
+			},
+		},
+	})
+
+	err = sub.WaitDelivered(waitCtx(t))
+	if got := ecollab.Reason(err); got != ecollab.CloseReasonSessionTerminated {
+		t.Fatalf("WaitDelivered = %v, want the session_terminated close", err)
+	}
+
+	m, ok := ecollab.Terminated(err)
+	if !ok {
+		t.Fatalf("Terminated(%v) found no message", err)
+	}
+
+	if m.Reason != ecollab.TerminateReasonSuperseded || m.Generation != 9 ||
+		m.Version != 14 {
+		t.Errorf("terminated = %+v, want superseded at version 14 to generation 9", m)
+	}
+
+	// The copy holds the refused edit, which the ended state lacks.
+	var title string
+
+	err = sub.Read(func(doc *goyjs.Doc) error {
+		title = titleOf(t, doc)
+
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("Read: %v", err)
+	}
+
+	if title != "Typed at the gate" {
+		t.Errorf("local title = %q, want the refused edit kept", title)
+	}
+}
+
+func handoverAnnounced(to int64) *collabv1.CollaborateResponse {
+	return &collabv1.CollaborateResponse{
+		Doc: testDoc,
+		Payload: &collabv1.CollaborateResponse_Event{
+			Event: &collabv1.Event{
+				Name: ecollab.EventGenerationHandover,
+				Data: ecollab.EncodeGenerationHandoverAnnounced(
+					ecollab.GenerationHandoverAnnounced{
+						To:     to,
+						GateAt: time.Date(2026, 12, 18, 9, 30, 2, 0, time.UTC),
+					}),
+			},
+		},
+	}
+}
+
 // TestClientStep2TooLarge: offline edits over MaxSyncStep2Bytes are
 // not sent; the subscribe fails with the size, and the caller's copy
 // is left alone even though the server had a catch-up for it.

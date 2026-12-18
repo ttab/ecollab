@@ -637,6 +637,16 @@ type SubscribeOptions struct {
 	// an id the mirror registry has superseded. Empty means the
 	// client named none.
 	AppIDs []string
+
+	// ConfigurationID is the configuration id the client's codecs
+	// run, lowercase hex, the one it fetched. Empty declares
+	// generation 0 and is not sent. Once the service has a
+	// generation registered, a read-write subscribe joins only a
+	// session of this configuration, hands over a session of a lower
+	// generation (a Close carrying generation_handover), and is
+	// refused otherwise (generation_refused); a read-only one joins
+	// only a session of its own configuration.
+	ConfigurationID string
 }
 
 // SubscribeOption keys recognised in the on-wire encoding. The
@@ -648,7 +658,15 @@ const (
 	SubscribeOptionObserver               = "observer"
 	SubscribeOptionLineage                = "lineage"
 	SubscribeOptionAppIDs                 = "app_ids"
+	SubscribeOptionConfigurationID        = "configuration_id"
 )
+
+// MaxConfigurationIDLen caps the byte length of a declared
+// configuration id: 64 hex characters, the hex SHA-256 it is, with
+// room for nothing else. The cap is all the envelope checks; whether
+// the id is one the service has registered is the service's
+// question.
+const MaxConfigurationIDLen = 64
 
 // MaxLineageLen caps the byte length of a declared lineage. A
 // lineage is a ULID, 26 bytes; the cap leaves room for another
@@ -701,6 +719,7 @@ const MaxAppIDLen = 128
 //   - "observer":                    1 byte (0 or 1)
 //   - "lineage":                     the lineage's bytes, as they are
 //   - "app_ids":                     varuint(N) + N varstring entries
+//   - "configuration_id":            the id's bytes, as they are
 //
 // The double length prefix on the value side (outer varbytes plus
 // inner key-specific encoding) is deliberate: it lets future
@@ -799,6 +818,18 @@ func EncodeSubscribeOptions(doc string, opts SubscribeOptions) ([]byte, error) {
 		})
 	}
 
+	if opts.ConfigurationID != "" {
+		if len(opts.ConfigurationID) > MaxConfigurationIDLen {
+			return nil, fmt.Errorf("%w: configuration_id is %d bytes, max %d",
+				ErrInvalidFrame, len(opts.ConfigurationID), MaxConfigurationIDLen)
+		}
+
+		entries = append(entries, kv{
+			key:   SubscribeOptionConfigurationID,
+			value: []byte(opts.ConfigurationID),
+		})
+	}
+
 	if len(entries) > MaxSubscribeOptionsEntries {
 		return nil, fmt.Errorf("%w: option count %d exceeds %d",
 			ErrInvalidFrame, len(entries), MaxSubscribeOptionsEntries)
@@ -893,6 +924,14 @@ func DecodeSubscribeOptions(payload []byte) (SubscribeOptions, error) {
 			}
 
 			opts.AppIDs = ids
+		case SubscribeOptionConfigurationID:
+			if len(valBytes) > MaxConfigurationIDLen {
+				return SubscribeOptions{}, fmt.Errorf(
+					"%w: configuration_id is %d bytes, max %d",
+					ErrInvalidFrame, len(valBytes), MaxConfigurationIDLen)
+			}
+
+			opts.ConfigurationID = string(valBytes)
 		default:
 			// Unknown key — skip silently for forward compatibility.
 			// The outer length prefix already advanced the cursor.

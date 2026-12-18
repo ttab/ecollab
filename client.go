@@ -44,6 +44,22 @@ const (
 	// this subscription has locally is. The data carries "by",
 	// "reason" and "session_id".
 	EventSessionReset = "session_reset"
+
+	// EventGenerationHandover: a client on a higher generation is
+	// taking the session over. Updates are refused with
+	// UpdateRefusedHandoverInProgress from the data's "gate_at", so a
+	// client sends what it holds before then; the session then ends
+	// with TerminateReasonSuperseded. A retry of a postponed handover
+	// announces it again. DecodeGenerationHandoverAnnounced reads the
+	// data, "to" and "gate_at".
+	EventGenerationHandover = "generation_handover"
+
+	// EventGenerationHandoverPostponed: the handover could not
+	// complete. The update gate is lifted and editing goes on; work
+	// refused under the gate is sent again. The data carries
+	// "reason", one of the HandoverPostponed* constants, which
+	// DecodeGenerationHandoverPostponed reads.
+	EventGenerationHandoverPostponed = "generation_handover_postponed"
 )
 
 // DefaultRefreshLeeway is how long before a token's expiry the

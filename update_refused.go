@@ -43,6 +43,14 @@ const (
 	// handshake, as for UpdateRefusedUnavailable. Awareness is not
 	// refused this way; the service drops it while the pause lasts.
 	UpdateRefusedRateLimited UpdateRefusedReason = "rate_limited"
+
+	// UpdateRefusedHandoverInProgress: the update arrived while the
+	// session's handover to a client on a higher generation had its
+	// update gate up (see EventGenerationHandover). Keep the work: an
+	// EventGenerationHandoverPostponed lifts the gate, and the work is
+	// sent again then; otherwise the session ends superseded, and the
+	// work is settled against its end like any the version lacks.
+	UpdateRefusedHandoverInProgress UpdateRefusedReason = "handover_in_progress"
 )
 
 // UpdateRefused is the data of an EventUpdateRefused event.
@@ -70,8 +78,9 @@ func DecodeUpdateRefused(data []byte) (UpdateRefused, error) {
 
 // UpdateRefusedError is WaitDelivered's answer when the service
 // refused work this subscription sent — a sync step 2, or an update
-// made with Update — for a reason other than a publish soft-stop,
-// which the subscription waits out on its own. The local document
+// made with Update — for a reason other than a publish soft-stop or
+// a handover's update gate, which the subscription waits out on its
+// own. The local document
 // still holds the work: a Resync sends whatever the session lacks
 // and clears the error.
 type UpdateRefusedError struct {

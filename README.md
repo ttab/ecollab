@@ -725,6 +725,8 @@ guessed at.
 | `publish_cleared` | The soft-stop is over, because the publish finished or expired. Updates flow again. | `by`, `reason` |
 | `session_reset` | An operator discarded the session's collaborative state; everything the subscription holds locally is gone from the session. | `by`, `reason`, `session_id` |
 | `update_refused` | The service did not forward an update or a sync step 2 the connection sent for the document, so that work is not in the session. | `reason` |
+| `generation_handover` | A client on a higher generation is taking the session over; updates are refused from `gate_at`, so send what you hold before then. | `to`, `gate_at` |
+| `generation_handover_postponed` | The handover could not complete: the update gate is lifted and editing goes on. | `reason` |
 
 `update_refused` is sent ahead of the `Synced` answering the
 client's next sync check, so a `Synced` still proves that every frame
@@ -756,11 +758,33 @@ what to do with the work, which is still in the client's copy:
   it over again with a later handshake, as for `unavailable`.
   Awareness for the document is dropped while the pause lasts, not
   refused.
+- `handover_in_progress` — refused under a handover's update gate
+  (see [Generations and handovers](#generations-and-handovers)). Keep
+  the work: send it again after `generation_handover_postponed`, or,
+  when the session ends `superseded` instead, settle it against that
+  end like any work the last version lacks.
 
 A reason the client does not know is treated as `unavailable`.
 Read-only, frozen and reaped subscriptions are not answered this
 way: they keep their `Close`. Awareness is never refused with it.
 `DecodeUpdateRefused` reads the payload.
+
+`generation_handover`'s data is `ecollab.GenerationHandoverAnnounced`,
+`DecodeGenerationHandoverAnnounced` reads it, and a retry of a
+postponed handover announces it again:
+
+```json
+{"to": 9, "gate_at": "2026-12-18T09:30:02Z"}
+```
+
+`generation_handover_postponed`'s is
+`ecollab.GenerationHandoverPostponed`, read by
+`DecodeGenerationHandoverPostponed`, with the reasons of a postponed
+handover close below:
+
+```json
+{"reason": "reflect_failed"}
+```
 
 ### Close reasons
 
@@ -775,21 +799,35 @@ fresh session — throwing the copy away first when its `reason` is
 `rebuilt` — `session_ending` means that session's eviction is
 still finishing — keep the document and its lineage and subscribe
 again after a short wait, `token_expired` means re-authorize, `rate_limited`
-means coalesce rather than reconnect, and `lineage_mismatch` means the
+means coalesce rather than reconnect, `lineage_mismatch` means the
 client's copy belongs to a history the session no longer has — keep
-it, recover what is worth keeping, and subscribe again from empty.
+it, recover what is worth keeping, and subscribe again from empty —
+`generation_refused` means the configuration the client declared may
+not join the document now — what to do depends on its `reason` — and
+`generation_handover` means the subscribe is handing the document's
+session over to the client's configuration — read the document and
+subscribe again once the session has ended. `subscribe_failed` is
+retryable after a backoff, and is also what a subscribe gets when the
+service cannot read its registered configurations or cannot run the
+declared one.
 
-Two of the messages are structured, each a JSON object carrying a
-`reason` and a repository `version`: `session_terminated`'s says how
-the session ended and the state it ended with, and
-`lineage_mismatch`'s says how the client's own lineage ended.
+Four of the messages are structured, each a JSON object.
+`session_terminated`'s says how the session ended and the state it
+ended with, and `lineage_mismatch`'s says how the client's own
+lineage ended; both carry a `reason` and a repository `version`.
+`generation_refused`'s says why the declared configuration was refused
+and which generations would be served, and `generation_handover`'s
+which generation the session is handed to and whether the handover is
+postponed. [Generations and handovers](#generations-and-handovers)
+describes the last two, and what each kind of client does with them.
 
 `session_terminated`'s message is `ecollab.SessionTerminated`: the
 `reason` the session ended — `frozen` for a publish, `evicted`,
-`sketch_promoted`, `sketch_discarded`, `lease_lost`, `tail_gap`, or
-`rebuilt` —
+`sketch_promoted`, `sketch_discarded`, `lease_lost`, `tail_gap`,
+`rebuilt`, `superseded` or `exclusive_idle` —
 the repository `version` a freeze
-published (absent otherwise), the `session_id` that ended,
+published, or a handover or an idle close wrote (absent otherwise),
+the `session_id` that ended,
 the `state_vector` the session ended with, the Yjs lib0 state vector,
 and its `delete_set`, a Yjs v1 update with no structs carrying the
 ended state's whole delete set, both base64-encoded, and on a freeze
@@ -889,6 +927,32 @@ state of a copy the client throws away is not worth comparing:
 {"reason": "rebuilt"}
 ```
 
+`superseded` is a session handed over to a client on a higher
+generation: its last version was written under its own configuration,
+its lineage has ended, and the next session starts a new one from that
+version, so the copy cannot rejoin it. The message carries the
+`version` written, the `state_vector` and `delete_set` it was made
+from, and the `generation` the session was handed to. Settle the copy
+as after a freeze — set aside what the ended state lacks — and take a
+configuration of at least `generation` before subscribing again: one
+on the old configuration is refused `generation_refused`. When no
+version was written the message carries no state, and the whole copy
+is set aside:
+
+```json
+{"reason": "superseded", "version": 14, "session_id": "01K6HA2B7C9D3E5F8G0H1J4K6M", "state_vector": "AqTVgcwKOY2Iq7oEAw==", "delete_set": "AAEFAQAC", "generation": 9}
+```
+
+`exclusive_idle` is a session on an exclusive configuration whose
+document had not changed for thirty minutes. It carries the final
+`version` and the state it was made from, settled as after a freeze;
+it is never resumed, and subscribing again starts a new session from
+that version:
+
+```json
+{"reason": "exclusive_idle", "version": 15, "session_id": "01K6HA2B7C9D3E5F8G0H1J4K6M", "state_vector": "AqTVgcwKOY2Iq7oEAw==", "delete_set": "AAEFAQAC"}
+```
+
 `rebuilt` is the one reason that is not a session ending, and the
 one where subscribing again with the old copy is wrong: the stale
 copy's entries survive the merge. A client treats a reason it does
@@ -919,6 +983,8 @@ compare the copy against the version it was last in step with:
 | `expired` | nobody came back within the 24 hour resume window; the document itself did not change | can go back in, compared against `version` |
 | `anchor_moved` | the document was written outside collaboration after the eviction, or deleted and recreated | predates the repository's current version; compare before re-applying |
 | `lease_lost` | the service lost the session's repository lease to another holder, which owns the document now | predates whatever that holder wrote; compare against the repository's current version before re-applying |
+| `superseded` | the session was handed over to a client on a higher generation; `version` is its last | set aside what it holds beyond `version` |
+| `exclusive_closed` | the session ran an exclusive configuration, whose sessions are never resumed; `version` is its last | set aside what it holds beyond `version` |
 | `unknown` | the server has no record of it; also the value for any reason a client does not know | is the client's to judge |
 
 `version` is zero when the lineage knew no repository version, as a
@@ -926,6 +992,35 @@ sketch's does not.
 
 `EncodeLineageMismatch` and `DecodeLineageMismatch` are the codec,
 and the client hands the result over decoded.
+
+`generation_refused`'s message is `ecollab.GenerationRefused`: the
+`reason`, the configuration id the subscribe `declared` (empty for
+generation 0), its rank as `declared_generation` (0 when it is
+exclusive or not registered), the lowest generation that would be
+served as `required`, the service's `current` and `minimum`
+generations, and for `occupied` only, `held_by`, the subjects of the
+writers of the session that holds the document:
+
+```json
+{"reason": "occupied", "declared": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08", "declared_generation": 9, "required": 9, "current": 9, "minimum": 7, "held_by": ["core://user/anna"]}
+```
+
+`generation_handover`'s is `ecollab.GenerationHandover`: the
+generation the session is handed `to`, `since` when the first client
+asked for it, and whether it is `postponed`, with the `reason` it could
+not complete (`reflect_failed`, `version_refused`,
+`unsupported_contract`, `module_unavailable`, `repository_unavailable`,
+or `not_built` from a service that does not run handovers yet), empty
+otherwise:
+
+```json
+{"to": 9, "since": "2026-12-18T09:30:00Z", "postponed": false, "reason": ""}
+```
+
+A reason a client does not know, in either, decodes as itself and is
+never an error. `EncodeGenerationRefused`, `DecodeGenerationRefused`,
+`EncodeGenerationHandover` and `DecodeGenerationHandover` are the
+codecs, and the client hands both over decoded.
 
 The constants are untyped, so they compare directly against the
 wire's plain string.
@@ -1023,7 +1118,7 @@ value in the document's lineage root; see
 ["The lineage root"](#the-lineage-root) for why. `Resync` declares
 the subscription's current lineage unless told otherwise.
 
-Four things can stop the edits from going through:
+Five things can stop the edits from going through:
 
 - **A publish soft-stop.** The server refuses an update while a
   publish is in progress, the client's Step 2 included. A Step 1 that
@@ -1039,6 +1134,16 @@ Four things can stop the edits from going through:
   `update_refused` says so outright, for an update made with `Update`
   as well as for a Step 2, and an update it refused is owed and sent
   in the same re-handshake.
+- **A handover's update gate.** While a session is being handed over
+  to a client on a higher generation, the service refuses updates
+  with `handover_in_progress`. That refusal is what tells the client
+  the gate is up: from then on the Step 2 is held, as under a
+  soft-stop, and the work is owed until
+  `generation_handover_postponed` lifts the gate, when the
+  subscription re-handshakes and sends it. A handover that completes
+  ends the subscription with `session_terminated` `superseded`
+  instead; `WaitDelivered` returns that close, and the work stays in
+  the local copy to be settled against its state.
 - **An update refusal.** The service could not take the Step 2, or
   an update, for another reason — it answers `update_refused` with
   `unavailable`, `rate_limited` or `not_subscribed`. The client does
@@ -1068,6 +1173,80 @@ Four things can stop the edits from going through:
   away is safe: the client has already told the server to close the
   subscription it gave up, and the new `Subscribe` waits until the
   server has finished answering the old one.
+
+### Generations and handovers
+
+A client declares the configuration it stages with — the
+configuration id its codecs run, the one it fetched — with
+`WithConfiguration`:
+
+```go
+sub, err := c.Subscribe(ctx, docID,
+	ecollab.WithConfiguration(configurationID))
+```
+
+It travels as `Subscribe.configuration_id`. A client that declares
+nothing is **generation 0**. While the service has no generation
+registered, nothing is gated and every subscribe is generation 0,
+whatever it declares. Once it has, the service ranks each declared
+configuration by the generation it is registered under, and a session
+runs one configuration for its whole life:
+
+- A read-write subscribe joins only a session of its own
+  configuration. One on a higher generation than the open session's
+  hands that session over: the session's writers are stopped, its last
+  version is written under its own configuration, and it ends. The
+  subscribe that asked is answered `generation_handover`, a
+  `*GenerationHandoverError`.
+- Anything else the gate will not let in is refused
+  `generation_refused`, a `*GenerationRefusedError`. A read-only
+  subscribe joins only a session of its own configuration and never
+  hands anything over. Named documents are never gated.
+
+What a client does on each:
+
+| Close | What to do |
+| --- | --- |
+| `generation_refused` `retired` or `below_document` | Read the document; take a configuration of at least `required` (a page reloads once its source serves it), then subscribe again. |
+| `generation_refused` `unknown` | On a generation: take the current configuration once; alert if it persists. On an exclusive configuration: retry on a backoff. |
+| `generation_refused` `occupied` | Read the document; `held_by` names who has it. Subscribe again once that session has ended. |
+| `generation_refused` `other_configuration` | An observer a reload cannot help. Read the document; subscribe again once that session has ended. |
+| `generation_handover` | Read the document; subscribe again once the session has ended, or after a backoff. `postponed` means its writers are still at work. |
+| `session_terminated` `superseded` | Settle the copy against the message's state, then take a configuration of at least `generation` before subscribing again. |
+| `session_terminated` `exclusive_idle` | Settle the copy as after a freeze; subscribe again to go on editing. |
+| `lineage_mismatch` `superseded` or `exclusive_closed` | Set the copy aside, recover what it holds beyond `version`, subscribe again from empty. |
+| `update_refused` `handover_in_progress` | Nothing: the client holds the work until the gate lifts or the session ends. |
+| `subscribe_failed` | Retry after a backoff: the service could not place the subscribe. |
+
+**For clients that are not chrome.** The Go client does not
+resubscribe by itself after any of these; the caller does, and it has
+no watch to tell it when a session has ended, so it retries on a
+backoff:
+
+- After `generation_handover`, subscribe again with the same
+  configuration on a backoff of a few seconds. Until the session has
+  ended the answer is `generation_handover` again; then the subscribe
+  starts a new lineage from the version the handover wrote, so
+  subscribe with an empty document, not the old copy.
+- After `session_terminated` `superseded`, the session's last version
+  holds everything the service took. Compare the copy against the
+  message's `state_vector` and `delete_set` (`LacksDeletions`), keep
+  what is missing, and take a configuration of at least `generation`:
+  subscribing again on the old one is refused `below_document`.
+- After `generation_refused`, act on its reason as above. For
+  `retired` and `below_document`, the same declaration is refused
+  until the client runs a configuration of at least `required`, and
+  that holds for observers too: a client that cannot change its
+  configuration, such as one that declares nothing, can then read the
+  document only from the repository. For `occupied` and
+  `other_configuration`, read the repository version and retry on a
+  backoff.
+
+A client that edits on an instance that registers generations must
+declare its configuration before the first registration there: until
+then it is generation 0, which the service refuses once its minimum
+passes 0, and its sessions are handed over by the first client on a
+generation.
 
 ### It needs HTTP/2, and that is easy to get wrong
 
@@ -1116,7 +1295,11 @@ Two shapes, and `ecollab.Reason` reads both:
   `session_terminated` close's message from it. A
   `lineage_mismatch` close arrives as a `*LineageMismatchError`,
   which carries both lineages and the reason and version, and
-  unwraps to the `*CloseError`.
+  unwraps to the `*CloseError`. A `generation_refused` close arrives
+  as a `*GenerationRefusedError`, carrying the decoded
+  `GenerationRefused`, and a `generation_handover` close as a
+  `*GenerationHandoverError`, carrying the decoded
+  `GenerationHandover`; both unwrap the same way.
 - `*StreamError` is how the stream itself ended: a connection-wide
   refusal is the stream's status rather than a message on it,
   because a Connect stream has one. `Code` is shared between
@@ -1184,6 +1367,28 @@ the session's lineage and the server's state vector
 (`SyncedPayload`; `DecodeSynced` still reads the mode alone, and a
 frame from an older server ends after it), and the subscribe-options
 frame carries the lineage a client declares under the `lineage` key.
+
+The subscribe-options frame also carries the configuration a client
+declares, under the `configuration_id` key: the id's bytes, at most
+`MaxConfigurationIDLen` (64), which the encoder and the decoder both
+enforce. An empty id is not sent, so a client declaring nothing writes
+the frame a client from before the key does, byte for byte. A decoder
+that does not know a key skips it on its length prefix, so an older
+server ignores it, and this one skips the `owner_revision` key an
+unreleased build wrote. For doc `doc`, with nothing declared and with
+configuration
+`9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08`,
+the frames are:
+
+```
+03646f630900
+03646f63090110636f6e66696775726174696f6e5f6964403966383664303831383834633764363539613266656161306335356164303135613362663466316232623062383232636431356436633135623066303061303038
+```
+
+That is `varstring "doc"` (`03646f63`), type 9 (`09`), the option
+count, then the key as a varstring (`10` and `configuration_id`) and
+the id's 64 bytes behind their length (`40`).
+`TestSubscribeOptionsConfigurationWire` pins both.
 
 Server-side clients do not need it: the `Collaborate` bidirectional
 stream carries the same messages as protobuf. The envelope is the

@@ -3,7 +3,9 @@ package ecollab_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
+	"reflect"
 	"sync"
 	"testing"
 	"time"
@@ -445,6 +447,224 @@ func TestClientSubscribeRefusedIsAnError(t *testing.T) {
 	}
 }
 
+// TestClientConfiguration: the configuration id declared with
+// WithConfiguration travels in the Subscribe, and a subscribe without
+// it declares nothing, which is generation 0.
+func TestClientConfiguration(t *testing.T) {
+	const configurationID = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
+
+	f := newFakeStream()
+	f.syncedOnSubscribe(collabv1.SubscriptionMode_SUBSCRIPTION_MODE_READ_WRITE)
+
+	c := ecollab.NewClient(t.Context(), f)
+
+	if _, err := c.Subscribe(t.Context(), testDoc,
+		ecollab.WithConfiguration(configurationID)); err != nil {
+		t.Fatalf("Subscribe: %v", err)
+	}
+
+	sent := lastOf[*collabv1.CollaborateRequest_Subscribe](t, f).Subscribe
+
+	if sent.GetConfigurationId() != configurationID {
+		t.Errorf("configuration_id = %q, want %q",
+			sent.GetConfigurationId(), configurationID)
+	}
+
+	if _, err := c.Subscribe(t.Context(), testDoc+"-undeclared"); err != nil {
+		t.Fatalf("Subscribe: %v", err)
+	}
+
+	sent = lastOf[*collabv1.CollaborateRequest_Subscribe](t, f).Subscribe
+
+	if sent.GetConfigurationId() != "" {
+		t.Errorf("undeclared configuration_id = %q, want empty",
+			sent.GetConfigurationId())
+	}
+}
+
+// refuseSubscribes makes f answer every Subscribe with a Close
+// carrying reason and message.
+func refuseSubscribes(f *fakeStream, reason, message string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	f.onSend = func(f *fakeStream, req *collabv1.CollaborateRequest) {
+		if _, ok := req.GetPayload().(*collabv1.CollaborateRequest_Subscribe); !ok {
+			return
+		}
+
+		f.push(&collabv1.CollaborateResponse{
+			Doc: req.GetDoc(),
+			Payload: &collabv1.CollaborateResponse_Close{
+				Close: &collabv1.Close{Reason: reason, Message: message},
+			},
+		})
+	}
+}
+
+// TestClientGenerationRefused: a generation_refused close of a
+// subscribe is a *GenerationRefusedError carrying the decoded message,
+// with the *CloseError underneath, and leaves nothing behind.
+func TestClientGenerationRefused(t *testing.T) {
+	refused := ecollab.GenerationRefused{
+		Reason:             ecollab.GenerationRefusedOccupied,
+		Declared:           "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+		DeclaredGeneration: 9,
+		Required:           9,
+		Current:            9,
+		Minimum:            7,
+		HeldBy:             []string{"core://user/anna"},
+	}
+
+	f := newFakeStream()
+	refuseSubscribes(f, ecollab.CloseReasonGenerationRefused,
+		ecollab.EncodeGenerationRefused(refused))
+
+	c := ecollab.NewClient(t.Context(), f)
+
+	_, err := c.Subscribe(t.Context(), testDoc,
+		ecollab.WithConfiguration(refused.Declared))
+
+	var genErr *ecollab.GenerationRefusedError
+	if !errors.As(err, &genErr) {
+		t.Fatalf("Subscribe error = %v, want a *GenerationRefusedError", err)
+	}
+
+	if genErr.Doc != testDoc {
+		t.Errorf("doc = %q, want %q", genErr.Doc, testDoc)
+	}
+
+	if !reflect.DeepEqual(genErr.GenerationRefused, refused) {
+		t.Errorf("refusal = %+v, want %+v", genErr.GenerationRefused, refused)
+	}
+
+	var closed *ecollab.CloseError
+	if !errors.As(err, &closed) {
+		t.Fatalf("Subscribe error = %v, want a *CloseError underneath", err)
+	}
+
+	if got := ecollab.Reason(err); got != ecollab.CloseReasonGenerationRefused {
+		t.Errorf("Reason = %q, want %q", got, ecollab.CloseReasonGenerationRefused)
+	}
+
+	if c.Subscription(testDoc) != nil {
+		t.Error("a refused subscribe left a subscription behind")
+	}
+}
+
+// TestClientGenerationHandover: a generation_handover close of a
+// subscribe is a *GenerationHandoverError carrying the decoded
+// message, with the *CloseError underneath.
+func TestClientGenerationHandover(t *testing.T) {
+	handover := ecollab.GenerationHandover{
+		To:        9,
+		Since:     time.Date(2026, 12, 18, 9, 30, 0, 0, time.UTC),
+		Postponed: true,
+		Reason:    ecollab.HandoverPostponedVersionRefused,
+	}
+
+	f := newFakeStream()
+	refuseSubscribes(f, ecollab.CloseReasonGenerationHandover,
+		ecollab.EncodeGenerationHandover(handover))
+
+	c := ecollab.NewClient(t.Context(), f)
+
+	_, err := c.Subscribe(t.Context(), testDoc)
+
+	var hoErr *ecollab.GenerationHandoverError
+	if !errors.As(err, &hoErr) {
+		t.Fatalf("Subscribe error = %v, want a *GenerationHandoverError", err)
+	}
+
+	if hoErr.Doc != testDoc || hoErr.GenerationHandover != handover {
+		t.Errorf("handover = %q %+v, want %q %+v",
+			hoErr.Doc, hoErr.GenerationHandover, testDoc, handover)
+	}
+
+	if got := ecollab.Reason(err); got != ecollab.CloseReasonGenerationHandover {
+		t.Errorf("Reason = %q, want %q", got, ecollab.CloseReasonGenerationHandover)
+	}
+
+	if c.Subscription(testDoc) != nil {
+		t.Error("an answered subscribe left a subscription behind")
+	}
+}
+
+// TestClientGenerationCloseUnreadable: a generation close whose
+// message is not the JSON the server sends is still its error type,
+// zero-valued, with its reason intact.
+func TestClientGenerationCloseUnreadable(t *testing.T) {
+	for _, reason := range []string{
+		ecollab.CloseReasonGenerationRefused,
+		ecollab.CloseReasonGenerationHandover,
+	} {
+		t.Run(reason, func(t *testing.T) {
+			f := newFakeStream()
+			refuseSubscribes(f, reason, "not json")
+
+			c := ecollab.NewClient(t.Context(), f)
+
+			_, err := c.Subscribe(t.Context(), testDoc)
+
+			var (
+				refused  *ecollab.GenerationRefusedError
+				handover *ecollab.GenerationHandoverError
+			)
+
+			switch reason {
+			case ecollab.CloseReasonGenerationRefused:
+				if !errors.As(err, &refused) {
+					t.Fatalf("error = %v, want a *GenerationRefusedError", err)
+				}
+			default:
+				if !errors.As(err, &handover) {
+					t.Fatalf("error = %v, want a *GenerationHandoverError", err)
+				}
+			}
+
+			if got := ecollab.Reason(err); got != reason {
+				t.Errorf("Reason = %q, want %q", got, reason)
+			}
+		})
+	}
+}
+
+// TestClientLineageEndsAtAHandover: a lineage_mismatch for a copy
+// whose lineage a handover or an exclusive session's close ended is a
+// *LineageMismatchError with that reason, and a reason this build
+// does not know is carried as itself.
+func TestClientLineageEndsAtAHandover(t *testing.T) {
+	for _, reason := range []ecollab.LineageEndReason{
+		ecollab.LineageEndReasonSuperseded,
+		ecollab.LineageEndReasonExclusiveClosed,
+		"from_the_future",
+	} {
+		t.Run(string(reason), func(t *testing.T) {
+			f := newFakeStream()
+			refuseSubscribes(f, ecollab.CloseReasonLineageMismatch,
+				ecollab.EncodeLineageMismatch(ecollab.LineageMismatch{
+					Lineage: "01K6H9Z3QJ8M5V2X4N7P0R1S2T",
+					Reason:  reason,
+					Version: 14,
+				}))
+
+			c := ecollab.NewClient(t.Context(), f)
+
+			_, err := c.Subscribe(t.Context(), testDoc,
+				ecollab.WithLineage("01K6H9Y0AAAAAAAAAAAAAAAAAA"))
+
+			var mismatch *ecollab.LineageMismatchError
+			if !errors.As(err, &mismatch) {
+				t.Fatalf("error = %v, want a *LineageMismatchError", err)
+			}
+
+			if mismatch.Reason != reason || mismatch.Version != 14 {
+				t.Errorf("mismatch = %+v, want %s at 14", mismatch, reason)
+			}
+		})
+	}
+}
+
 // TestClientStreamRefusalCarriesTheReason: a connection-wide refusal
 // is the stream's terminal status, and the structured reason travels
 // in the error metadata the service attaches. Reading it is what
@@ -733,7 +953,7 @@ func refusal(t *testing.T, code connect.Code, reason string) error {
 	cErr := connect.NewError(code, errors.New(reason))
 	cErr.AddDetail(detail)
 
-	return cErr
+	return fmt.Errorf("refuse the stream: %w", cErr)
 }
 
 // errorMetaBytes encodes elephantine.rpc.ErrorMeta's

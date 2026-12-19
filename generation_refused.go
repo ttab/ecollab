@@ -5,6 +5,15 @@ import (
 	"fmt"
 )
 
+// GenerationZeroConfigurationID is the reserved configuration id that
+// names generation 0, the RegisterMirror modules, to the service's
+// DescribeMirror and StageBlocks. A subscription whose
+// [Subscription.Configuration] reports an empty id is in generation 0 and
+// passes this to them, since an empty id there names the current
+// generation. It is not declared on a subscribe: declaring nothing is how
+// a subscribe declares generation 0.
+const GenerationZeroConfigurationID = "generation-0"
+
 // GenerationRefusedReason says why a CloseReasonGenerationRefused
 // close refused a subscribe at the generation gate, and with it what
 // the client does next.
@@ -48,11 +57,8 @@ const (
 	// GenerationRefusedOtherConfiguration: an observer of another
 	// configuration than the open session's, which a reload cannot
 	// fix: the observer is on a higher generation than the session,
-	// or either of them is exclusive. Also a subscribe with
-	// AdoptSessionConfiguration at a session of generation 0 while a
-	// generation is current, which it may not adopt: generation 0 has no
-	// configuration id to name to the mirror RPCs. Read the document,
-	// and subscribe again once that session has ended.
+	// or either of them is exclusive. Read the document, and subscribe
+	// again once that session has ended.
 	GenerationRefusedOtherConfiguration GenerationRefusedReason = "other_configuration"
 )
 

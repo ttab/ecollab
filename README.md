@@ -1291,11 +1291,15 @@ What it still meets:
   document; it neither renews nor delays the handover.
 - `exclusive_idle` and an exclusive session's eviction end it as any
   writer.
-- At a session of generation 0 while a generation is current it is
-  refused `generation_refused` `other_configuration`: generation 0 has
-  no configuration id, and an empty id names the current generation to
-  the mirror RPCs, so the client would stage with the wrong rules.
-  Read the document, and subscribe again once that session has ended.
+- At a session of generation 0 it joins like any other, and
+  `Configuration()` reports an empty id. Pass
+  `GenerationZeroConfigurationID` (`"generation-0"`) to `DescribeMirror`
+  and `StageBlocks` for it: an empty id there names the current
+  generation.
+- With no session open but a resume row of an older registered
+  configuration that its own pages could still resume, it starts at
+  that configuration and resumes the lineage, so an agent never ends
+  one that people can come back to.
 - A session whose configuration this release cannot run is refused
   `subscribe_failed`, retryable, as a declaration of it is.
 

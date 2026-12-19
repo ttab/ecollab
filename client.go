@@ -617,6 +617,7 @@ func (c *Client) dispatch(msg *collabv1.CollaborateResponse) {
 	case *collabv1.CollaborateResponse_Update:
 		s.flushStep2()
 		s.apply(p.Update.GetUpdate())
+		s.observeUpdate()
 		s.deliverUpdate(p.Update.GetUpdate(), p.Update.GetSeed())
 	case *collabv1.CollaborateResponse_SyncStep1:
 		s.answerStep1(p.SyncStep1.GetStateVector())

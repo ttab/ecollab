@@ -222,6 +222,15 @@ type Subscription struct {
 	// announcement does not set it, since updates flow until its
 	// gate_at; the refusal is what shows the gate is up. A handover
 	// that completes ends the subscription instead.
+	//
+	// The postponement is a stateless event, and one that is lost
+	// would leave the work held for good, so two other things clear it
+	// too: a fresh generation_handover announcement, which is a gate
+	// armed again for a later gate_at (updates flow until then), and an
+	// update of the session arriving over the live path, which the
+	// service accepted, so its gate is not up. Either can come from just
+	// before the gate went up; the owed work is then refused again and
+	// held again, at the cost of one handshake.
 	handoverGated bool
 
 	// inFlight is a sync step 2 that has gone out and not yet been
@@ -1163,8 +1172,10 @@ func (s *Subscription) signalDeliveryLocked() {
 //
 // A handover's update gate is followed the same way, from the
 // update_refused with handover_in_progress that shows it is up to the
-// generation_handover_postponed that lifts it; work owed under either
-// is sent once neither holds it. A handover that completes ends the
+// generation_handover_postponed that lifts it, or a fresh
+// generation_handover announcement, or an update of the session on the
+// live path (see handoverGated); work owed under either is sent once
+// neither holds it. A handover that completes ends the
 // subscription with session_terminated superseded instead, and
 // WaitDelivered then reports that.
 //
@@ -1199,16 +1210,40 @@ func (s *Subscription) observeEvent(ev Event) {
 			// that only the read loop can deliver.
 			go s.rehandshake()
 		}
-	case EventGenerationHandoverPostponed:
-		s.mu.Lock()
-		s.handoverGated = false
-		spawn := s.resumeLocked()
+	case EventGenerationHandoverPostponed, EventGenerationHandover:
+		// The postponement lifts the gate; an announcement arms it
+		// again for a later gate_at, and updates flow until then.
+		s.liftHandoverGate()
+	}
+}
+
+// liftHandoverGate clears handoverGated and sends the work it held,
+// when nothing else holds it.
+func (s *Subscription) liftHandoverGate() {
+	s.mu.Lock()
+
+	if !s.handoverGated {
 		s.mu.Unlock()
 
-		if spawn {
-			go s.rehandshake()
-		}
+		return
 	}
+
+	s.handoverGated = false
+	spawn := s.resumeLocked()
+	s.mu.Unlock()
+
+	if spawn {
+		// Not on the read loop: the handshake waits for a Synced that
+		// only the read loop can deliver.
+		go s.rehandshake()
+	}
+}
+
+// observeUpdate follows an update of the session that arrived over
+// the live path: the service accepted it, so a handover's gate is not
+// up, whatever this subscription last heard (see handoverGated).
+func (s *Subscription) observeUpdate() {
+	s.liftHandoverGate()
 }
 
 // resumeLocked reports whether work held back by a publish soft-stop

@@ -1060,6 +1060,91 @@ func TestClientResendsAnUpdateRefusedDuringHandover(t *testing.T) {
 	}
 }
 
+// TestClientHandoverGateLiftsWithoutThePostponement: the
+// generation_handover_postponed event is stateless and can be lost.
+// Work held by a handover's gate is sent all the same when the gate is
+// armed again (a fresh generation_handover announcement), or when an
+// update of the session arrives over the live path, which the service
+// only sends once it has accepted it.
+func TestClientHandoverGateLiftsWithoutThePostponement(t *testing.T) {
+	cases := map[string]func(t *testing.T) *collabv1.CollaborateResponse{
+		"announcement": func(*testing.T) *collabv1.CollaborateResponse {
+			return handoverAnnounced(9)
+		},
+		"accepted_update": func(t *testing.T) *collabv1.CollaborateResponse {
+			t.Helper()
+
+			other := goyjs.New()
+			t.Cleanup(other.Close)
+
+			if err := other.MapSetString(ecollab.RootName, "language", "sv"); err != nil {
+				t.Fatal(err)
+			}
+
+			return &collabv1.CollaborateResponse{
+				Doc: testDoc,
+				Payload: &collabv1.CollaborateResponse_Update{
+					Update: &collabv1.Update{Update: other.EncodeStateV1()},
+				},
+			}
+		},
+	}
+
+	for name, lift := range cases {
+		t.Run(name, func(t *testing.T) {
+			f := newFakeStream()
+			srv := newSessionServer(t)
+			srv.attach(f)
+
+			c := ecollab.NewClient(t.Context(), f)
+
+			sub, err := c.Subscribe(t.Context(), testDoc)
+			if err != nil {
+				t.Fatalf("Subscribe: %v", err)
+			}
+
+			srv.set(func(srv *sessionServer) {
+				srv.refuseWith = ecollab.UpdateRefusedHandoverInProgress
+			})
+
+			err = sub.Update(t.Context(), func(doc *goyjs.Doc) error {
+				return doc.MapSetString(ecollab.RootName, "title", "Typed at the gate")
+			})
+			if err != nil {
+				t.Fatalf("Update: %v", err)
+			}
+
+			eventually(t, "the update to be owed", func() bool {
+				short, cancel := context.WithTimeout(t.Context(), 10*time.Millisecond)
+				defer cancel()
+
+				return errors.Is(sub.WaitDelivered(short), context.DeadlineExceeded)
+			})
+
+			// The postponement that lifts the gate is lost; the gate
+			// is down at the service.
+			srv.set(func(srv *sessionServer) { srv.refuseWith = "" })
+
+			short, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+			defer cancel()
+
+			if err := sub.WaitDelivered(short); !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("WaitDelivered before anything lifted the gate = %v, want the work owed", err)
+			}
+
+			f.push(lift(t))
+
+			if err := sub.WaitDelivered(waitCtx(t)); err != nil {
+				t.Fatalf("WaitDelivered once the gate lifted: %v", err)
+			}
+
+			if got := srv.title(t); got != "Typed at the gate" {
+				t.Errorf("server title = %q, want the held edit", got)
+			}
+		})
+	}
+}
+
 // TestClientHandoverEndsWithWorkOwed: work refused under the gate of
 // a handover that completes is settled against the session's end:
 // WaitDelivered returns the superseded close, whose message carries

@@ -16,6 +16,7 @@ import (
 	"github.com/ttab/elephant-api/newsdoc"
 	"github.com/ttab/goyjs"
 	"google.golang.org/protobuf/encoding/protowire"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/anypb"
 )
 
@@ -479,6 +480,100 @@ func TestClientConfiguration(t *testing.T) {
 	if sent.GetConfigurationId() != "" {
 		t.Errorf("undeclared configuration_id = %q, want empty",
 			sent.GetConfigurationId())
+	}
+}
+
+// TestClientAdoptSessionConfiguration: AdoptSessionConfiguration
+// travels in the Subscribe beside the fallback WithConfiguration
+// declares, and the configuration the Synced reports is the
+// subscription's, generation 0's empty id included. A Synced that
+// reports none leaves Configuration unknown, and a later one that
+// reports none does not forget what an earlier one said.
+func TestClientAdoptSessionConfiguration(t *testing.T) {
+	const (
+		fallback = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
+		adopted  = "60303ae22b998861bce3b28f33eec1be758a213c86c93c076dbe9f558c11c752"
+	)
+
+	reported := map[string]*string{
+		testDoc:          proto.String(adopted),
+		testDoc + "-0":   proto.String(""),
+		testDoc + "-old": nil,
+	}
+
+	f := newFakeStream()
+
+	f.mu.Lock()
+	f.onSend = func(f *fakeStream, req *collabv1.CollaborateRequest) {
+		if _, ok := req.GetPayload().(*collabv1.CollaborateRequest_Subscribe); !ok {
+			return
+		}
+
+		f.push(&collabv1.CollaborateResponse{
+			Doc: req.GetDoc(),
+			Payload: &collabv1.CollaborateResponse_Synced{
+				Synced: &collabv1.Synced{
+					Mode:            collabv1.SubscriptionMode_SUBSCRIPTION_MODE_READ_WRITE,
+					ConfigurationId: reported[req.GetDoc()],
+				},
+			},
+		})
+	}
+	f.mu.Unlock()
+
+	c := ecollab.NewClient(t.Context(), f)
+
+	s, err := c.Subscribe(t.Context(), testDoc,
+		ecollab.AdoptSessionConfiguration(), ecollab.WithConfiguration(fallback))
+	if err != nil {
+		t.Fatalf("Subscribe: %v", err)
+	}
+
+	sent := lastOf[*collabv1.CollaborateRequest_Subscribe](t, f).Subscribe
+
+	if !sent.GetAdoptSessionConfiguration() || sent.GetConfigurationId() != fallback {
+		t.Errorf("subscribe = adopt %v, configuration_id %q; want adopt with the fallback",
+			sent.GetAdoptSessionConfiguration(), sent.GetConfigurationId())
+	}
+
+	if id, ok := s.Configuration(); !ok || id != adopted {
+		t.Errorf("Configuration() = %q, %v; want %q, true", id, ok, adopted)
+	}
+
+	// A repeat handshake whose Synced reports nothing keeps it.
+	reported[testDoc] = nil
+
+	if _, err := s.Resync(t.Context()); err != nil {
+		t.Fatalf("Resync: %v", err)
+	}
+
+	if id, ok := s.Configuration(); !ok || id != adopted {
+		t.Errorf("Configuration() after a Synced reporting none = %q, %v; want %q, true",
+			id, ok, adopted)
+	}
+
+	zero, err := c.Subscribe(t.Context(), testDoc+"-0", ecollab.AdoptSessionConfiguration())
+	if err != nil {
+		t.Fatalf("Subscribe: %v", err)
+	}
+
+	if id, ok := zero.Configuration(); !ok || id != "" {
+		t.Errorf("generation 0 Configuration() = %q, %v; want \"\", true", id, ok)
+	}
+
+	old, err := c.Subscribe(t.Context(), testDoc+"-old")
+	if err != nil {
+		t.Fatalf("Subscribe: %v", err)
+	}
+
+	sent = lastOf[*collabv1.CollaborateRequest_Subscribe](t, f).Subscribe
+
+	if sent.GetAdoptSessionConfiguration() {
+		t.Error("a subscribe without the option adopts")
+	}
+
+	if id, ok := old.Configuration(); ok {
+		t.Errorf("unreported Configuration() = %q, true; want false", id)
 	}
 }
 

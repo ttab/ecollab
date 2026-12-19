@@ -313,6 +313,16 @@ func EncodeSynced(doc, mode string) ([]byte, error) {
 //	varstring lineage       // the session's lineage; "" when unknown
 //	varuint   sv_length
 //	bytes     state_vector  // the server's lib0 state vector
+//	[varuint  configured    // 1: a configuration id follows
+//	 varstring configuration_id]
+//
+// The configuration fields are present only when the server reports
+// the session's configuration, for a repository document or a sketch:
+// configured is 1 and configuration_id is the id, lowercase hex, empty
+// for generation 0. A frame without them, from a named document or a
+// server that predates them, ends after the state vector and decodes
+// with ConfigurationReported false. A configured of 0 carries no id,
+// and is how a later field can follow without one.
 //
 // Lineage and StateVector are what the Collaborate stream carries in
 // its Synced message: the lineage the client persists beside its
@@ -326,10 +336,20 @@ type SyncedPayload struct {
 	Mode        string
 	Lineage     string
 	StateVector []byte
+
+	// ConfigurationID is the configuration of the session the
+	// subscription is in, the one the client names to DescribeMirror
+	// and StageBlocks; empty for generation 0. It is only meaningful
+	// when ConfigurationReported is true.
+	ConfigurationID string
+	// ConfigurationReported says the frame carries ConfigurationID.
+	// An encoder writes the configuration fields only when it is set.
+	ConfigurationReported bool
 }
 
 // EncodeSyncedPayload builds a synced frame carrying the mode, the
-// session's lineage and the server's state vector.
+// session's lineage and the server's state vector, and the session's
+// configuration when ConfigurationReported is set.
 func EncodeSyncedPayload(doc string, p SyncedPayload) ([]byte, error) {
 	var pl lib0.Encoder
 	pl.WriteVarString(p.Mode)
@@ -337,12 +357,23 @@ func EncodeSyncedPayload(doc string, p SyncedPayload) ([]byte, error) {
 	pl.WriteVarUint(uint64(len(p.StateVector)))
 	pl.WriteBytes(p.StateVector)
 
+	if p.ConfigurationReported {
+		if len(p.ConfigurationID) > MaxConfigurationIDLen {
+			return nil, fmt.Errorf("%w: configuration_id is %d bytes, max %d",
+				ErrInvalidFrame, len(p.ConfigurationID), MaxConfigurationIDLen)
+		}
+
+		pl.WriteVarUint(1)
+		pl.WriteVarString(p.ConfigurationID)
+	}
+
 	return Encode(Frame{Doc: doc, Type: MessageSynced, Payload: pl.Bytes()})
 }
 
 // DecodeSyncedPayload parses a MessageSynced payload. A payload that
 // ends after the mode — an empty one, or one from EncodeSynced —
-// decodes with an empty lineage and a nil state vector.
+// decodes with an empty lineage and a nil state vector, and one that
+// ends after the state vector with ConfigurationReported false.
 func DecodeSyncedPayload(payload []byte) (SyncedPayload, error) {
 	if len(payload) == 0 {
 		return SyncedPayload{}, nil
@@ -380,6 +411,34 @@ func DecodeSyncedPayload(payload []byte) (SyncedPayload, error) {
 	if len(sv) > 0 {
 		p.StateVector = sv
 	}
+
+	if d.EOF() {
+		return p, nil
+	}
+
+	configured, err := d.ReadVarUint()
+	if err != nil {
+		return SyncedPayload{}, fmt.Errorf("synced: read configured: %w", err)
+	}
+
+	if configured != 1 {
+		// No configuration; whatever follows is a later field this
+		// build does not know.
+		return p, nil
+	}
+
+	id, err := d.ReadVarString()
+	if err != nil {
+		return SyncedPayload{}, fmt.Errorf("synced: read configuration id: %w", err)
+	}
+
+	if len(id) > MaxConfigurationIDLen {
+		return SyncedPayload{}, fmt.Errorf("%w: synced configuration_id is %d bytes, max %d",
+			ErrInvalidFrame, len(id), MaxConfigurationIDLen)
+	}
+
+	p.ConfigurationID = id
+	p.ConfigurationReported = true
 
 	return p, nil
 }
@@ -645,8 +704,18 @@ type SubscribeOptions struct {
 	// session of this configuration, hands over a session of a lower
 	// generation (a Close carrying generation_handover), and is
 	// refused otherwise (generation_refused); a read-only one joins
-	// only a session of its own configuration.
+	// only a session of its own configuration. With
+	// AdoptSessionConfiguration it is only the configuration a session
+	// starts at when none is open, and empty is the current generation.
 	ConfigurationID string
+
+	// AdoptSessionConfiguration asks to join the open session at its
+	// configuration, whichever it is, rather than declaring one; the
+	// Synced frame reports the configuration the subscription is in.
+	// Only for a client that runs no codecs of its own. False is not
+	// sent, so a client that does not adopt writes the frame an older
+	// client does, byte for byte.
+	AdoptSessionConfiguration bool
 }
 
 // SubscribeOption keys recognised in the on-wire encoding. The
@@ -659,6 +728,7 @@ const (
 	SubscribeOptionLineage                = "lineage"
 	SubscribeOptionAppIDs                 = "app_ids"
 	SubscribeOptionConfigurationID        = "configuration_id"
+	SubscribeOptionAdoptSession           = "adopt_session_configuration"
 )
 
 // MaxConfigurationIDLen caps the byte length of a declared
@@ -720,6 +790,7 @@ const MaxAppIDLen = 128
 //   - "lineage":                     the lineage's bytes, as they are
 //   - "app_ids":                     varuint(N) + N varstring entries
 //   - "configuration_id":            the id's bytes, as they are
+//   - "adopt_session_configuration": 1 byte (1); sent only when set
 //
 // The double length prefix on the value side (outer varbytes plus
 // inner key-specific encoding) is deliberate: it lets future
@@ -830,6 +901,13 @@ func EncodeSubscribeOptions(doc string, opts SubscribeOptions) ([]byte, error) {
 		})
 	}
 
+	if opts.AdoptSessionConfiguration {
+		entries = append(entries, kv{
+			key:   SubscribeOptionAdoptSession,
+			value: []byte{1},
+		})
+	}
+
 	if len(entries) > MaxSubscribeOptionsEntries {
 		return nil, fmt.Errorf("%w: option count %d exceeds %d",
 			ErrInvalidFrame, len(entries), MaxSubscribeOptionsEntries)
@@ -932,6 +1010,14 @@ func DecodeSubscribeOptions(payload []byte) (SubscribeOptions, error) {
 			}
 
 			opts.ConfigurationID = string(valBytes)
+		case SubscribeOptionAdoptSession:
+			if len(valBytes) != 1 {
+				return SubscribeOptions{}, fmt.Errorf(
+					"%w: adopt_session_configuration value must be 1 byte, got %d",
+					ErrInvalidFrame, len(valBytes))
+			}
+
+			opts.AdoptSessionConfiguration = valBytes[0] != 0
 		default:
 			// Unknown key — skip silently for forward compatibility.
 			// The outer length prefix already advanced the cursor.

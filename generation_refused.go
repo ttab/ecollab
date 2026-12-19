@@ -48,8 +48,11 @@ const (
 	// GenerationRefusedOtherConfiguration: an observer of another
 	// configuration than the open session's, which a reload cannot
 	// fix: the observer is on a higher generation than the session,
-	// or either of them is exclusive. Read the document, and subscribe
-	// again once that session has ended.
+	// or either of them is exclusive. Also a subscribe with
+	// AdoptSessionConfiguration at a session of generation 0 while a
+	// generation is current, which it may not adopt: generation 0 has no
+	// configuration id to name to the mirror RPCs. Read the document,
+	// and subscribe again once that session has ended.
 	GenerationRefusedOtherConfiguration GenerationRefusedReason = "other_configuration"
 )
 

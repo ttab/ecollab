@@ -657,6 +657,115 @@ func TestSubscribeOptionsConfigurationWire(t *testing.T) {
 	}
 }
 
+// TestSubscribeOptionsAdoptWire pins the adopt_session_configuration
+// option to the bytes a client writes: the key, then a one-byte value
+// of 1. Unset is not sent, so a client that does not adopt writes the
+// frame an older client does, byte for byte.
+func TestSubscribeOptionsAdoptWire(t *testing.T) {
+	adopt := "1b" + hex.EncodeToString([]byte("adopt_session_configuration")) + "01" + "01"
+
+	cases := []struct {
+		name string
+		in   envelope.SubscribeOptions
+		want string
+	}{
+		{
+			name: "not adopting",
+			in:   envelope.SubscribeOptions{AdoptSessionConfiguration: false},
+			want: "03646f63" + "09" + "00",
+		},
+		{
+			name: "adopting",
+			in:   envelope.SubscribeOptions{AdoptSessionConfiguration: true},
+			want: "03646f63" + "09" + "01" + adopt,
+		},
+		{
+			// Keys in the encoder's order: the fallback id before the
+			// flag.
+			name: "adopting with a fallback configuration",
+			in: envelope.SubscribeOptions{
+				ConfigurationID:           testConfigurationID,
+				AdoptSessionConfiguration: true,
+			},
+			want: "03646f63" + "09" + "02" +
+				"10" + hex.EncodeToString([]byte("configuration_id")) +
+				"40" + hex.EncodeToString([]byte(testConfigurationID)) +
+				adopt,
+		},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			wire, err := envelope.EncodeSubscribeOptions("doc", c.in)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if got := hex.EncodeToString(wire); got != c.want {
+				t.Errorf("frame = %s, want %s", got, c.want)
+			}
+
+			frame, err := envelope.Decode(wire)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			got, err := envelope.DecodeSubscribeOptions(frame.Payload)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if got.AdoptSessionConfiguration != c.in.AdoptSessionConfiguration ||
+				got.ConfigurationID != c.in.ConfigurationID {
+				t.Errorf("decoded = %+v, want %+v", got, c.in)
+			}
+		})
+	}
+
+	// The literal the README and chrome's test pin.
+	const pinned = "03646f6309011b61646f70745f73657373696f6e5f636f6e66696775726174696f6e0101"
+
+	if cases[1].want != pinned {
+		t.Errorf("pinned frame = %s, want %s", cases[1].want, pinned)
+	}
+
+	// An older decoder skips the key on its length prefix.
+	wire, err := envelope.EncodeSubscribeOptions("doc", envelope.SubscribeOptions{
+		Observer:                  boolPtr(true),
+		AdoptSessionConfiguration: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	frame, err := envelope.Decode(wire)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	skipped, err := skipKeys(frame.Payload, envelope.SubscribeOptionAdoptSession)
+	if err != nil {
+		t.Fatalf("skip the key as an older decoder would: %v", err)
+	}
+
+	if skipped != 1 {
+		t.Errorf("skipped %d keys, want 1", skipped)
+	}
+
+	// A value that is not one byte is refused.
+	var pl lib0.Encoder
+
+	pl.WriteVarUint(1)
+	pl.WriteVarString(envelope.SubscribeOptionAdoptSession)
+	pl.WriteVarUint(2)
+	pl.WriteBytes([]byte{1, 1})
+
+	_, err = envelope.DecodeSubscribeOptions(pl.Bytes())
+	if !errors.Is(err, envelope.ErrInvalidFrame) {
+		t.Fatalf("Decode err = %v, want ErrInvalidFrame", err)
+	}
+}
+
 // TestSubscribeOptionsConfigurationIDRefused: an over-long id is
 // refused by the encoder and by the decoder.
 func TestSubscribeOptionsConfigurationIDRefused(t *testing.T) {
@@ -886,6 +995,122 @@ func TestRoundTripSyncedPayload(t *testing.T) {
 
 	if got.Mode != "" || got.Lineage != "" || got.StateVector != nil {
 		t.Errorf("empty payload = %+v, want zero", got)
+	}
+}
+
+// TestSyncedConfigurationWire pins the synced frame's configuration
+// fields: after the state vector, a varuint 1 and the configuration id
+// as a varstring, empty for generation 0. A frame that does not report
+// one ends after the state vector, byte for byte what an older server
+// wrote, and decodes with ConfigurationReported false; an older
+// decoder stops after the state vector and never reads them.
+func TestSyncedConfigurationWire(t *testing.T) {
+	head := "03646f63" + "07" +
+		"0a" + hex.EncodeToString([]byte("read_write")) + "00" + "00"
+
+	cases := []struct {
+		name string
+		in   envelope.SyncedPayload
+		want string
+	}{
+		{
+			name: "not reported",
+			in:   envelope.SyncedPayload{Mode: "read_write"},
+			want: head,
+		},
+		{
+			name: "a configuration",
+			in: envelope.SyncedPayload{
+				Mode:                  "read_write",
+				ConfigurationID:       testConfigurationID,
+				ConfigurationReported: true,
+			},
+			want: head + "01" + "40" + hex.EncodeToString([]byte(testConfigurationID)),
+		},
+		{
+			name: "generation 0",
+			in: envelope.SyncedPayload{
+				Mode:                  "read_write",
+				ConfigurationReported: true,
+			},
+			want: head + "01" + "00",
+		},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			wire, err := envelope.EncodeSyncedPayload("doc", c.in)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if got := hex.EncodeToString(wire); got != c.want {
+				t.Errorf("frame = %s, want %s", got, c.want)
+			}
+
+			frame, err := envelope.Decode(wire)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			got, err := envelope.DecodeSyncedPayload(frame.Payload)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if got.ConfigurationReported != c.in.ConfigurationReported ||
+				got.ConfigurationID != c.in.ConfigurationID || got.Mode != c.in.Mode {
+				t.Errorf("decoded = %+v, want %+v", got, c.in)
+			}
+		})
+	}
+
+	// The literal the README pins.
+	const pinned = "03646f63070a726561645f777269746500000100"
+
+	if cases[2].want != pinned {
+		t.Errorf("pinned frame = %s, want %s", cases[2].want, pinned)
+	}
+
+	// A configured of 0 carries no id, whatever follows it.
+	var pl lib0.Encoder
+
+	pl.WriteVarString("read_only")
+	pl.WriteVarString("")
+	pl.WriteVarUint(0)
+	pl.WriteVarUint(0)
+	pl.WriteBytes([]byte{0x05, 0xff})
+
+	got, err := envelope.DecodeSyncedPayload(pl.Bytes())
+	if err != nil {
+		t.Fatalf("decode a later field: %v", err)
+	}
+
+	if got.ConfigurationReported || got.Mode != "read_only" {
+		t.Errorf("decoded = %+v, want no configuration", got)
+	}
+
+	// An over-long id is refused both ways.
+	long := strings.Repeat("a", envelope.MaxConfigurationIDLen+1)
+
+	_, err = envelope.EncodeSyncedPayload("doc", envelope.SyncedPayload{
+		ConfigurationID: long, ConfigurationReported: true,
+	})
+	if !errors.Is(err, envelope.ErrInvalidFrame) {
+		t.Fatalf("Encode err = %v, want ErrInvalidFrame", err)
+	}
+
+	var bad lib0.Encoder
+
+	bad.WriteVarString("read_only")
+	bad.WriteVarString("")
+	bad.WriteVarUint(0)
+	bad.WriteVarUint(1)
+	bad.WriteVarString(long)
+
+	_, err = envelope.DecodeSyncedPayload(bad.Bytes())
+	if !errors.Is(err, envelope.ErrInvalidFrame) {
+		t.Fatalf("Decode err = %v, want ErrInvalidFrame", err)
 	}
 }
 

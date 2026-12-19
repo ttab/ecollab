@@ -30,6 +30,7 @@ type subscribeConfig struct {
 	freezeOn    []string
 	lineage     string
 	configID    string
+	adopt       bool
 	doc         *goyjs.Doc
 	onUpdate    func(update []byte, seed bool)
 	onAwareness func(update []byte)
@@ -124,6 +125,36 @@ func WithConfiguration(configurationID string) SubscribeOption {
 	}
 }
 
+// AdoptSessionConfiguration asks to join the document's open session at
+// that session's configuration, whichever it is, instead of declaring
+// one. With no session open, a session starts at the configuration
+// WithConfiguration declares, or at the current generation when it
+// declares none, exactly as a declaration of it would.
+// Subscription.Configuration reports the configuration the
+// subscription ended up in.
+//
+// An adopting subscribe never hands a session over, so it is never
+// answered with a *GenerationHandoverError, and it is not refused for
+// the configuration of the session it adopts. It may still be refused
+// with a *GenerationRefusedError on a fresh start, as the declaration
+// would be, and with GenerationRefusedOtherConfiguration at a session
+// of generation 0 once a generation is current: that configuration has
+// no id to name to the mirror RPCs. A session already being handed over
+// is joined, and its updates are refused and it ends with the session's
+// other writers.
+//
+// It is only for a client that runs no codecs of its own: one that
+// stages through the service's StageBlocks and takes its marks from
+// DescribeMirror, naming the configuration Configuration reports. A
+// client that stages with its own codecs must declare the configuration
+// they run with WithConfiguration and leave this unset, or it writes
+// staging the session's configuration may not read.
+func AdoptSessionConfiguration() SubscribeOption {
+	return func(c *subscribeConfig) {
+		c.adopt = true
+	}
+}
+
 // OnUpdate registers a callback for every document update the
 // subscription receives, called after it has been applied to the
 // local document. The seed flag says the emitter called it
@@ -195,6 +226,11 @@ type Subscription struct {
 	lineage  string
 	serverSV []byte
 	err      error
+
+	// configuration is the session's configuration as a Synced
+	// reported it; configured says one did.
+	configuration string
+	configured    bool
 
 	// declared is the lineage the latest handshake declared, kept
 	// for the error a lineage_mismatch refusal of it becomes.
@@ -310,7 +346,8 @@ type Subscription struct {
 // the session no longer has, a *GenerationRefusedError when the
 // configuration declared with WithConfiguration may not join the
 // document, a *GenerationHandoverError when the subscribe is handing
-// the document's session over to that configuration, a
+// the document's session over to that configuration (never with
+// AdoptSessionConfiguration), a
 // *ResyncTooLargeError when its offline
 // edits are too large to send, and the stream's terminal error when
 // the refusal took the whole connection, as the subscription cap
@@ -401,12 +438,13 @@ func (c subscribeConfig) request(
 ) *collabv1.CollaborateRequest_Subscribe {
 	return &collabv1.CollaborateRequest_Subscribe{
 		Subscribe: &collabv1.Subscribe{
-			StateVector:            sv,
-			AdvertisePresence:      c.advertise,
-			Observer:               c.observer,
-			FreezeOnWorkflowStates: c.freezeOn,
-			Lineage:                lineage,
-			ConfigurationId:        c.configID,
+			StateVector:               sv,
+			AdvertisePresence:         c.advertise,
+			Observer:                  c.observer,
+			FreezeOnWorkflowStates:    c.freezeOn,
+			Lineage:                   lineage,
+			ConfigurationId:           c.configID,
+			AdoptSessionConfiguration: c.adopt,
 		},
 	}
 }
@@ -437,6 +475,24 @@ func (s *Subscription) Lineage() string {
 	defer s.mu.Unlock()
 
 	return s.lineage
+}
+
+// Configuration is the configuration id of the session the
+// subscription is in, as the latest Synced reported it: lowercase hex,
+// empty for generation 0. It is the configuration declared with
+// WithConfiguration, or the one adopted with AdoptSessionConfiguration,
+// and the one to name to DescribeMirror and StageBlocks for this
+// document. ok is false before the first Synced, for a named document,
+// and from a server too old to report it.
+//
+// A session keeps its configuration for its whole life, so it does not
+// change while the subscription is live; a new subscription after the
+// session ended may be in another.
+func (s *Subscription) Configuration() (id string, ok bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	return s.configuration, s.configured
 }
 
 // ServerStateVector is the server's state vector as the latest
@@ -949,6 +1005,9 @@ type syncedState struct {
 	mode     SubscriptionMode
 	lineage  string
 	serverSV []byte
+	// configuration is the session's configuration, nil when the
+	// Synced did not report one.
+	configuration *string
 }
 
 func (s *Subscription) setSynced(st syncedState) {
@@ -966,6 +1025,12 @@ func (s *Subscription) setSynced(st syncedState) {
 	// reason to forget what an earlier Synced said.
 	if st.lineage != "" {
 		s.lineage = st.lineage
+	}
+
+	// Likewise for the configuration, which a session never changes.
+	if st.configuration != nil {
+		s.configuration = *st.configuration
+		s.configured = true
 	}
 
 	s.mu.Unlock()

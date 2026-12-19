@@ -626,6 +626,8 @@ func (c *Client) dispatch(msg *collabv1.CollaborateResponse) {
 			mode:     modeOf(p.Synced.GetMode()),
 			lineage:  p.Synced.GetLineage(),
 			serverSV: p.Synced.GetStateVector(),
+			// Nil when the server did not report it.
+			configuration: p.Synced.ConfigurationId,
 		})
 	case *collabv1.CollaborateResponse_Close:
 		s.release()

@@ -1248,6 +1248,66 @@ then it is generation 0, which the service refuses once its minimum
 passes 0, and its sessions are handed over by the first client on a
 generation.
 
+### Adopting the session's configuration
+
+A client that runs **no codecs of its own** — one that stages only
+through the service's `StageBlocks` and takes its marks from
+`DescribeMirror`, as an agent's editing gateway does — is correct at
+any registered configuration, as long as it names that configuration
+to those calls. It adopts the open session's configuration instead of
+declaring one, so it never ends a session people are editing:
+
+```go
+sub, err := c.Subscribe(ctx, docID,
+	ecollab.AdoptSessionConfiguration())
+if err != nil {
+	return err
+}
+
+configurationID, _ := sub.Configuration()
+// Name configurationID to DescribeMirror and StageBlocks.
+```
+
+It travels as `Subscribe.adopt_session_configuration`. With a session
+open the subscribe joins it, whatever its configuration — a lower
+generation than the current one, an exclusive configuration, one below
+the document's watermark or the minimum, one already being handed
+over — and never hands it over, so it is never answered
+`generation_handover`. With none open it starts one at the
+configuration `WithConfiguration` declares, or at the current
+generation when it declares none, exactly as that declaration would
+(and may be refused as it would, `below_document` included).
+`Subscription.Configuration` reports the configuration the
+subscription is in, from `Synced.configuration_id`: empty for
+generation 0, and not reported (`ok` false) for a named document or by
+a service too old to say.
+
+What it still meets:
+
+- At a session already being handed over it is a writer like the
+  session's others: its updates are refused `handover_in_progress`
+  once the gate is up, and the subscription ends `session_terminated`
+  `superseded`. Subscribe again with the option, from an empty
+  document; it neither renews nor delays the handover.
+- `exclusive_idle` and an exclusive session's eviction end it as any
+  writer.
+- At a session of generation 0 while a generation is current it is
+  refused `generation_refused` `other_configuration`: generation 0 has
+  no configuration id, and an empty id names the current generation to
+  the mirror RPCs, so the client would stage with the wrong rules.
+  Read the document, and subscribe again once that session has ended.
+- A session whose configuration this release cannot run is refused
+  `subscribe_failed`, retryable, as a declaration of it is.
+
+The service already trusts a client's declaration of the configuration
+its codecs run, and adopting gives a caller no access a declaration of
+the session's configuration would not: the same permission check, made
+first, and only a session already open at a configuration the service
+runs. A client that stages with codecs of its own must declare their
+configuration with `WithConfiguration` and leave this option off:
+adopting would have it write staging the session's configuration may
+not read.
+
 ### It needs HTTP/2, and that is easy to get wrong
 
 connect-go answers a bidirectional stream that arrived over HTTP/1.1
@@ -1368,6 +1428,22 @@ the session's lineage and the server's state vector
 frame from an older server ends after it), and the subscribe-options
 frame carries the lineage a client declares under the `lineage` key.
 
+For a repository document or a sketch the `Synced` frame then carries
+the session's configuration: a varuint `1` and the configuration id as
+a varstring, empty for generation 0
+(`SyncedPayload.ConfigurationReported` and `ConfigurationID`). A frame
+that does not report one, from a named document or an older server,
+ends after the state vector, byte for byte as before, and a decoder
+that predates the field stops there. A leading varuint other than `1`
+carries no id, which leaves room for a later field. For doc `doc`, mode
+`read_write`, no lineage, an empty state vector and generation 0:
+
+```
+03646f63070a726561645f777269746500000100
+```
+
+`TestSyncedConfigurationWire` pins it, and the frame with an id.
+
 The subscribe-options frame also carries the configuration a client
 declares, under the `configuration_id` key: the id's bytes, at most
 `MaxConfigurationIDLen` (64), which the encoder and the decoder both
@@ -1389,6 +1465,17 @@ That is `varstring "doc"` (`03646f63`), type 9 (`09`), the option
 count, then the key as a varstring (`10` and `configuration_id`) and
 the id's 64 bytes behind their length (`40`).
 `TestSubscribeOptionsConfigurationWire` pins both.
+
+`AdoptSessionConfiguration` is the `adopt_session_configuration` key
+with a one-byte value of `1`, sent only when set, so a client that does
+not adopt writes the frame it did before. For doc `doc` adopting with
+nothing else set:
+
+```
+03646f6309011b61646f70745f73657373696f6e5f636f6e66696775726174696f6e0101
+```
+
+`TestSubscribeOptionsAdoptWire` pins it.
 
 Server-side clients do not need it: the `Collaborate` bidirectional
 stream carries the same messages as protobuf. The envelope is the
